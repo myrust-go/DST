@@ -504,27 +504,37 @@ mod tests {
         use crate::ecstore::SimCluster;
         use crate::topology::TopologyKind;
 
-        let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 2027);
-        let client = cluster.lock_client("n1");
-        let first = client
+        let cluster = SimCluster::new(TopologyKind::FourByTwo.spec(), 2027);
+        cluster.crash_node("n1");
+        cluster.restart_node("n1");
+        cluster.network.isolate_node("n4");
+        let first_client = cluster.lock_client("n1");
+        let first = first_client
             .acquire("bucket/key", "owner", 5_000, false)
             .await
             .unwrap();
-        let second = client
+        assert_eq!(first.granted_on, ["n1", "n2", "n3"]);
+
+        cluster.network.heal_all();
+        cluster.network.isolate_node("n1");
+        let second_client = cluster.lock_client("n2");
+        let second = second_client
             .acquire("bucket/key", "owner", 5_000, false)
             .await
             .unwrap();
-        assert!(second.fence_token > first.fence_token);
-        client.release(&first).await;
+        assert_eq!(second.granted_on, ["n2", "n3", "n4"]);
+
+        cluster.network.heal_all();
+        first_client.release(&first).await;
         assert!(
-            client
+            second_client
                 .acquire("bucket/key", "contender", 5_000, false)
                 .await
                 .is_err()
         );
-        client.release(&second).await;
+        second_client.release(&second).await;
         assert!(
-            client
+            second_client
                 .acquire("bucket/key", "contender", 5_000, false)
                 .await
                 .is_ok()
