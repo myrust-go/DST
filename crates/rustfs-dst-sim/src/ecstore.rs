@@ -69,6 +69,12 @@ pub enum StoreError {
     Indeterminate { generation: u64, version_id: String },
     #[error("precondition failed (If-Match / If-None-Match mismatch)")]
     PreconditionFailed,
+    #[error("invalid range start={start} end={end} len={len}")]
+    InvalidRange {
+        start: usize,
+        end: usize,
+        len: usize,
+    },
     #[error("distributed lock unavailable: {0}")]
     LockUnavailable(String),
     #[error("multipart upload not found: {0}")]
@@ -107,6 +113,22 @@ pub struct GetResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadResult {
+    pub generation: u64,
+    pub version_id: String,
+    pub payload_sha256: String,
+    pub orig_len: usize,
+}
+
+/// Range GET that exists only after a successful reconstruction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RangeGet {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub total_len: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListedObject {
     pub key: String,
     pub generation: u64,
@@ -118,6 +140,55 @@ pub struct ListedObject {
 pub struct PutConditions {
     pub if_match_sha256: Option<String>,
     pub if_none_match_any: bool,
+    /// Specific `If-None-Match` etag. Quotes are ignored. `"*"` matches any live object.
+    pub if_none_match_etag: Option<String>,
+}
+
+/// Strip whitespace and optional S3 double quotes from an ETag.
+pub fn etag_bare(raw: &str) -> &str {
+    raw.trim().trim_matches('"')
+}
+
+/// User metadata carried beside an object. Conditional GET must return it for
+/// both inline and non-inline objects (rustfs/rustfs#9136).
+#[derive(Clone, Debug, Default)]
+pub struct InlineObjectMeta {
+    pub user_metadata: BTreeMap<String, String>,
+    pub inline: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConditionalRead {
+    Ok { metadata: BTreeMap<String, String> },
+    NotModified { metadata: BTreeMap<String, String> },
+    Failed,
+}
+
+/// Evaluate conditional GET headers. A 304 keeps user metadata, including inline objects.
+pub fn conditional_read(
+    etag: &str,
+    meta: &InlineObjectMeta,
+    if_none_match: Option<&str>,
+    if_match: Option<&str>,
+) -> ConditionalRead {
+    if let Some(expected) = if_match
+        && etag_bare(expected) != etag
+    {
+        return ConditionalRead::Failed;
+    }
+    if let Some(presented) = if_none_match {
+        let bare = etag_bare(presented);
+        if bare == "*" || bare == etag {
+            return ConditionalRead::NotModified {
+                metadata: meta.user_metadata.clone(),
+            };
+        }
+    }
+    // `inline` does not change the metadata that a 200 or 304 returns.
+    let _ = meta.inline;
+    ConditionalRead::Ok {
+        metadata: meta.user_metadata.clone(),
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1033,10 +1104,21 @@ impl SimCluster {
             lock_client.release(&lease).await;
             return Err(StoreError::PreconditionFailed);
         }
+        if let Some(expected) = &conditions.if_none_match_etag {
+            let bare = etag_bare(expected);
+            let blocked = current_latest.as_ref().is_some_and(|meta| {
+                !meta.is_delete_marker && (bare == "*" || bare == meta.payload_sha256)
+            });
+            if blocked {
+                lock_client.release(&lease).await;
+                return Err(StoreError::PreconditionFailed);
+            }
+        }
         if let Some(expected_etag) = &conditions.if_match_sha256 {
+            let bare = etag_bare(expected_etag);
             let matches = current_latest
                 .as_ref()
-                .is_some_and(|m| !m.is_delete_marker && &m.payload_sha256 == expected_etag);
+                .is_some_and(|m| !m.is_delete_marker && bare == m.payload_sha256);
             if !matches {
                 lock_client.release(&lease).await;
                 return Err(StoreError::PreconditionFailed);
@@ -1365,6 +1447,95 @@ impl SimCluster {
         }
 
         Err(StoreError::NotFound(format!("{bucket}/{key}")))
+    }
+
+    /// Metadata HEAD. Does not reconstruct shard bytes.
+    pub async fn head_object(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+    ) -> Result<HeadResult, StoreError> {
+        let (responded, found) = self.read_all_metas(via_node, bucket, key, false).await;
+        if responded < self.topology.read_quorum {
+            return Err(StoreError::ReadQuorumNotMet {
+                healthy: responded,
+                required: self.topology.read_quorum,
+            });
+        }
+        if found.is_empty() {
+            return Err(StoreError::NotFound(format!("{bucket}/{key}")));
+        }
+        let mut by_gen: BTreeMap<u64, Vec<&ShardReadEntry>> = BTreeMap::new();
+        for entry in &found {
+            by_gen.entry(entry.1.generation).or_default().push(entry);
+        }
+        for (_gen, entries) in by_gen.into_iter().rev() {
+            let canonical = &entries[0].1;
+            if canonical.is_delete_marker {
+                if entries.len() >= self.topology.write_quorum {
+                    return Err(StoreError::NotFound(format!("{bucket}/{key}")));
+                }
+                continue;
+            }
+            return Ok(HeadResult {
+                generation: canonical.generation,
+                version_id: canonical.version_id.clone(),
+                payload_sha256: canonical.payload_sha256.clone(),
+                orig_len: canonical.orig_len,
+            });
+        }
+        Err(StoreError::NotFound(format!("{bucket}/{key}")))
+    }
+
+    /// Range GET. A missing shard that `get_object` cannot rebuild is an error
+    /// with no 206 body (rustfs/rustfs#9764).
+    pub async fn get_object_range(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<RangeGet, StoreError> {
+        let got = self.get_object(via_node, bucket, key).await?;
+        if start > end || end > got.payload.len() {
+            return Err(StoreError::InvalidRange {
+                start,
+                end,
+                len: got.payload.len(),
+            });
+        }
+        let body = got.payload[start..end].to_vec();
+        let status = if start == 0 && end == got.payload.len() {
+            200
+        } else {
+            206
+        };
+        Ok(RangeGet {
+            status,
+            body,
+            total_len: got.payload.len(),
+        })
+    }
+
+    /// Delete one data shard file while leaving `xl.meta` in place.
+    pub async fn remove_object_data_shard(
+        &self,
+        node_id: &str,
+        drive_idx: usize,
+        bucket: &str,
+        key: &str,
+        version_id: &str,
+    ) -> bool {
+        let Some(env) = self.nodes.get(node_id) else {
+            return false;
+        };
+        let Some(disk) = env.disks.get(drive_idx) else {
+            return false;
+        };
+        let path = format!("{bucket}/{key}/{version_id}/part.1");
+        disk.remove_file(&path).await.is_ok()
     }
 
     /// Quorum-merged `ListObjectsV2` returning all live keys in `bucket`.
@@ -2225,7 +2396,7 @@ mod tests {
                 b"writer-a",
                 PutConditions {
                     if_match_sha256: Some(etag_a),
-                    if_none_match_any: false,
+                    ..PutConditions::default()
                 }
             ),
             c_b.put_object(
@@ -2235,7 +2406,7 @@ mod tests {
                 b"writer-b",
                 PutConditions {
                     if_match_sha256: Some(etag_b),
-                    if_none_match_any: false,
+                    ..PutConditions::default()
                 }
             )
         );

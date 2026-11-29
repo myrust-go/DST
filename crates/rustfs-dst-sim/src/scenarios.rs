@@ -17,10 +17,17 @@
 //! Each scenario takes `(topology, seed)` and returns a [`ScenarioReport`]
 //! containing all invariant checks, CodeProbe coverage statistics, and a
 //! deterministic SHA-256 execution trace digest proving bit-for-bit replay.
+//!
+//! Issue numbers cited by a scenario are the upstream `rustfs/rustfs` behavior
+//! the model is intended to pin. A green run is not a product pass.
 
 use crate::ecstore::{PutConditions, SimCluster, StoreError};
 use crate::enterprise_data::{
     run_capacity_quota_scenario, run_on_demand_migration_scenario, run_s3_tables_scenario,
+};
+use crate::gaps::{
+    run_conditional_etag_scenario, run_ec0_fail_closed_scenario, run_ec1_heal_scenario,
+    run_format_bootstrap_scenario, run_lock_congestion_scenario, run_suspended_versioning_scenario,
 };
 use crate::governance::{
     run_lifecycle_expiration_scenario, run_lifecycle_tag_scenario,
@@ -44,6 +51,7 @@ use crate::scanner::{
 };
 use crate::security_obs::{
     run_audit_logging_scenario, run_bucket_notification_scenario, run_oidc_sts_scenario,
+    run_post_object_sts_scenario,
 };
 use crate::topology::{TopologyKind, TopologySpec};
 use crate::turmoil_cluster::run_turmoil_tcp_quorum_sim;
@@ -60,7 +68,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
-/// All supported deterministic simulation scenarios (7 core + 19 enterprise + 7 scanner + 4 composite = 37).
+/// All supported deterministic simulation scenarios (7 core + 19 enterprise + 7 scanner + 4 composite + 7 gap = 44).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScenarioKind {
     // --- Core Storage & Consensus Scenarios (7) ---
@@ -144,6 +152,22 @@ pub enum ScenarioKind {
     PoolHotReloadExpansion,
     /// [C4] 4-phase zero-downtime pool decommission removal (decommission maintenance mode, undrained/self-removal/unresolved/write-gate guards, live drain + bitrot/WORM safety, Pool 0 physical retirement with unchanged surviving PIDs).
     PoolHotReloadDecommission,
+
+    // --- Gap scenarios. Issue numbers are intent, not a product pass. ---
+    /// EC:0 / 1x1 missing data shard and Range GET fail closed (rustfs/rustfs#9764).
+    Ec0FailClosed,
+    /// Suspended versioning null delete marker stays `isLatest` (rustfs/rustfs#9713).
+    SuspendedVersioning,
+    /// PostObject form `x-amz-security-token` (rustfs/rustfs#9730, #1073).
+    PostObjectSts,
+    /// Lock-timeout schedule and Head/GET coherence (rustfs/rustfs#9329, #8822, #9586, #9518, #9028).
+    LockCongestion,
+    /// format.json / bootstrap / ready-with-zero-drives (rustfs/rustfs#9270, #9509, #9511, #9553, #9627).
+    FormatBootstrap,
+    /// Quoted and unquoted conditional ETags (rustfs/rustfs#1458, #9136).
+    ConditionalEtag,
+    /// EC:1 heal of one missing shard (rustfs/rustfs#8953).
+    Ec1Heal,
 }
 
 impl ScenarioKind {
@@ -196,7 +220,17 @@ impl ScenarioKind {
         ScenarioKind::PoolHotReloadDecommission,
     ];
 
-    pub const ALL: [ScenarioKind; 37] = [
+    pub const GAPS: [ScenarioKind; 7] = [
+        ScenarioKind::Ec0FailClosed,
+        ScenarioKind::SuspendedVersioning,
+        ScenarioKind::PostObjectSts,
+        ScenarioKind::LockCongestion,
+        ScenarioKind::FormatBootstrap,
+        ScenarioKind::ConditionalEtag,
+        ScenarioKind::Ec1Heal,
+    ];
+
+    pub const ALL: [ScenarioKind; 44] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -234,6 +268,13 @@ impl ScenarioKind {
         ScenarioKind::ExpansionRebalanceAllFeatures,
         ScenarioKind::PoolHotReloadExpansion,
         ScenarioKind::PoolHotReloadDecommission,
+        ScenarioKind::Ec0FailClosed,
+        ScenarioKind::SuspendedVersioning,
+        ScenarioKind::PostObjectSts,
+        ScenarioKind::LockCongestion,
+        ScenarioKind::FormatBootstrap,
+        ScenarioKind::ConditionalEtag,
+        ScenarioKind::Ec1Heal,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -275,6 +316,13 @@ impl ScenarioKind {
             Self::ExpansionRebalanceAllFeatures => "expansion-rebalance-all-features",
             Self::PoolHotReloadExpansion => "pool-hot-reload-expansion",
             Self::PoolHotReloadDecommission => "pool-hot-reload-decommission",
+            Self::Ec0FailClosed => "ec0-fail-closed",
+            Self::SuspendedVersioning => "suspended-versioning",
+            Self::PostObjectSts => "post-object-sts",
+            Self::LockCongestion => "lock-congestion",
+            Self::FormatBootstrap => "format-bootstrap",
+            Self::ConditionalEtag => "conditional-etag",
+            Self::Ec1Heal => "ec1-heal",
         }
     }
 
@@ -390,6 +438,27 @@ impl ScenarioKind {
             }
             Self::PoolHotReloadDecommission => {
                 "[C4] Zero-downtime 4-phase live pool decommission removal with maintenance guards, drain safety, physical Pool 0 retirement, and preserved surviving PIDs"
+            }
+            Self::Ec0FailClosed => {
+                "[G01/G20] SimECStore EC:0 and 1x1: a missing data shard must fail GET and Range GET, never 206 (intent: rustfs#9764)"
+            }
+            Self::SuspendedVersioning => {
+                "[G03] Suspended versioning keeps the null delete marker isLatest over a newer object (intent: rustfs#9713)"
+            }
+            Self::PostObjectSts => {
+                "[G02] PostObject accepts x-amz-security-token from the form field and rejects a bad token (intent: rustfs#9730, #1073)"
+            }
+            Self::LockCongestion => {
+                "[G08] Quorum lock budget does not 503 on one straggler; Head 200 implies GET is not SlowDown (intent: rustfs#9329, #8822, #9586, #9518, #9028)"
+            }
+            Self::FormatBootstrap => {
+                "[G09] format.json retry, poisoned format, rebuild, and DNS zero-drive ready fail closed (intent: rustfs#9270, #9509, #9511, #9553, #9627)"
+            }
+            Self::ConditionalEtag => {
+                "[G06] Quoted and unquoted ETags plus conditional GET metadata (intent: rustfs#1458, #9136)"
+            }
+            Self::Ec1Heal => {
+                "[G10] 3-node EC:1 heals one missing data shard and fails closed past parity (intent: rustfs#8953)"
             }
         }
     }
@@ -809,6 +878,71 @@ async fn run_scenario_async(
             )
             .await;
         }
+        ScenarioKind::Ec0FailClosed => {
+            ops = run_ec0_fail_closed_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::SuspendedVersioning => {
+            ops = run_suspended_versioning_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::PostObjectSts => {
+            ops =
+                run_post_object_sts_scenario(seed, cluster.probes.clone(), &mut oracle, &mut trace)
+                    .await;
+        }
+        ScenarioKind::LockCongestion => {
+            ops = run_lock_congestion_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::FormatBootstrap => {
+            ops = run_format_bootstrap_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ConditionalEtag => {
+            ops = run_conditional_etag_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::Ec1Heal => {
+            ops = run_ec1_heal_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
         ScenarioKind::TurmoilTcpCluster => {}
     }
 
@@ -865,7 +999,7 @@ async fn scenario_erasure_quorum(
                 &payload,
                 PutConditions {
                     if_none_match_any: true,
-                    if_match_sha256: None,
+                    ..PutConditions::default()
                 },
             )
             .await
@@ -883,7 +1017,7 @@ async fn scenario_erasure_quorum(
                 b"should-reject",
                 PutConditions {
                     if_none_match_any: true,
-                    if_match_sha256: None,
+                    ..PutConditions::default()
                 },
             )
             .await;
@@ -1000,7 +1134,7 @@ async fn scenario_erasure_quorum(
             replacement,
             PutConditions {
                 if_none_match_any: true,
-                if_match_sha256: None,
+                ..PutConditions::default()
             },
         )
         .await;

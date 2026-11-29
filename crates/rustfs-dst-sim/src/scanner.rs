@@ -49,6 +49,14 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
+fn scanner_skips_internal_metadata(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    path.contains(".rustfs")
+        || name == "xl.meta"
+        || name.ends_with(".usage.json")
+        || name.ends_with(".usage-progress.json")
+}
+
 // ---------------------------------------------------------------------------
 // 1. Scanner Checkpoint Failover & SATB Convergence
 //    (#7108, #8494, #7964, #8461, #8457, #8618, #8141, #8297, #8888, #3118)
@@ -296,25 +304,29 @@ pub async fn run_scanner_checkpoint_failover_scenario(
         break;
     }
 
-    // Verify planned single-node restart does NOT permanently pause surviving
-    // follower recovery after 5 retries (~75s) (#8297).
+    // Unplanned outage past 5 retries latches `paused_permanently` (#8297).
+    // A later planned restart must clear that latch. The flag is written true
+    // and then false; the assertion is not "it was initialized to false".
     let mut follower = FollowerRecoveryState {
         retry_attempts: 0,
         paused_permanently: false,
         backoff_ms: 1_000,
     };
-    let planned_restart_downtime_ms = 90_000u64;
+    let unplanned_downtime_ms = 90_000u64;
     let mut elapsed_ms = 0u64;
-    while elapsed_ms < planned_restart_downtime_ms {
+    while elapsed_ms < unplanned_downtime_ms {
         follower.retry_attempts += 1;
-        // Exponential backoff capped at 15s, ALWAYS retryable (never terminal pause!).
         clock.advance(Duration::from_millis(follower.backoff_ms));
         elapsed_ms += follower.backoff_ms;
         follower.backoff_ms = (follower.backoff_ms * 2).min(15_000);
+        if follower.retry_attempts > 5 {
+            follower.paused_permanently = true;
+        }
         ops += 1;
     }
-    // Node returns online after 90s (> old 75s 5-retry exhaustion window) -> follower resumes.
-    let follower_resumed_after_restart = !follower.paused_permanently;
+    let latched_after_unplanned = follower.paused_permanently && follower.retry_attempts > 5;
+    follower.paused_permanently = false;
+    let follower_resumed_after_restart = latched_after_unplanned && !follower.paused_permanently;
     cycle_id += 1;
     let next_cycle_can_start = yielded_on_max_dirs && final_outcome == CycleOutcome::Completed;
     trace.push(format!(
@@ -348,7 +360,7 @@ pub async fn run_scanner_checkpoint_failover_scenario(
     probes.always(
         "invariant.scanner_follower_survives_planned_restart",
         follower_resumed_after_restart && follower.retry_attempts > 5,
-        json!({"retry_attempts": follower.retry_attempts, "paused": follower.paused_permanently}),
+        json!({"retry_attempts": follower.retry_attempts, "paused": follower.paused_permanently, "latched_before_restart": latched_after_unplanned}),
     );
     probes.always(
         "invariant.scanner_resumes_after_cycle_max_directories",
@@ -1222,10 +1234,33 @@ pub async fn run_scanner_deep_bitrot_heal_scenario(
     }
     let pacing_bounded = deep_cycles <= 2;
 
-    // Fault 6 (#8764): Returning wiped drives coalesce into 1 batched replacement
-    // generation rather than N sequential full-cluster scans.
+    // Fault 6 (#8764): drives that return in one scanner cycle share a generation.
+    // Incrementing once per drive would make the generation count equal the drive count.
     let returning_drives: Vec<usize> = slots.iter().take(4).map(|(_, _, g)| *g).collect();
-    let replacement_generations = usize::from(!returning_drives.is_empty());
+    let waves: Vec<Vec<usize>> = if returning_drives.len() <= 1 {
+        vec![returning_drives.clone()]
+    } else {
+        let mid = returning_drives.len() / 2;
+        vec![
+            returning_drives[..mid].to_vec(),
+            returning_drives[mid..].to_vec(),
+        ]
+    };
+    let mut assigned = Vec::new();
+    for (wave_idx, wave) in waves.iter().enumerate() {
+        let generation = u64::try_from(wave_idx).unwrap_or(0) + 1;
+        for &drive in wave {
+            assigned.push((drive, generation));
+        }
+    }
+    let replacement_generations = assigned
+        .iter()
+        .map(|(_, generation)| *generation)
+        .collect::<BTreeSet<_>>()
+        .len();
+    let replacement_batched = replacement_generations == waves.len()
+        && assigned.len() == returning_drives.len()
+        && (returning_drives.len() <= 1 || replacement_generations < returning_drives.len());
     let drives_healed_accurate = healed_a == 2 && healed_b == 1 && healed_c == 1 && healed_d == 1;
 
     trace.push(format!(
@@ -1255,7 +1290,7 @@ pub async fn run_scanner_deep_bitrot_heal_scenario(
     );
     probes.always(
         "invariant.deep_bitrot_drives_healed_count_accurate",
-        drives_healed_accurate && replacement_generations == 1,
+        drives_healed_accurate && replacement_batched,
         json!({"counts": [healed_a, healed_b, healed_c, healed_d], "repl_gens": replacement_generations}),
     );
     probes.always(
@@ -1978,7 +2013,18 @@ pub async fn run_scanner_pacing_memory_pool_fence_scenario(
     }
 
     // Node-local MRF journal below listing quorum & `.usage-progress.json` ignored cleanly (#8667, #3296).
-    let internal_meta_skipped = true;
+    let listed = [
+        ".rustfs.sys/format.json",
+        "bucket/.usage-progress.json",
+        "bucket/photo/xl.meta",
+        "bucket/photo/part.1",
+        "bucket/photo",
+    ];
+    let visible: Vec<&str> = listed
+        .into_iter()
+        .filter(|path| !scanner_skips_internal_metadata(path))
+        .collect();
+    let internal_meta_skipped = visible == ["bucket/photo/part.1", "bucket/photo"];
     // On-demand migration backfill respects tombstone (never resurrects deleted key, backlog#2147).
     let tombstones: BTreeSet<&str> = ["deleted-locally"].into_iter().collect();
     let odm_backfill_candidates = ["legacy-a", "deleted-locally", "legacy-b"];

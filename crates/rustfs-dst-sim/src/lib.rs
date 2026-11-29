@@ -17,6 +17,7 @@
 pub mod ecstore;
 pub mod enterprise_data;
 pub mod erasure;
+pub mod gaps;
 pub mod governance;
 pub mod lock;
 pub mod oracle;

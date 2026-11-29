@@ -43,7 +43,7 @@ enum Command {
         /// Scenario slug or "all" to run every scenario.
         #[arg(long, default_value = "all")]
         scenario: String,
-        /// RustFS cluster topology: 4x4, 3x2, or 4x2.
+        /// RustFS cluster topology: 1x1, 1x4, 3x1, 4x4, 3x2, or 4x2.
         #[arg(long, default_value = "4x4")]
         topology: TopologyKind,
         /// Starting seed (inclusive).
@@ -83,6 +83,7 @@ fn parse_scenarios(raw: &str) -> Result<Vec<ScenarioKind>, String> {
         "enterprise" => Ok(ScenarioKind::ENTERPRISE.to_vec()),
         "scanner" => Ok(ScenarioKind::SCANNER.to_vec()),
         "composite" => Ok(ScenarioKind::COMPOSITE.to_vec()),
+        "gaps" => Ok(ScenarioKind::GAPS.to_vec()),
         "replication" => Ok(vec![
             ScenarioKind::SiteReplication,
             ScenarioKind::BucketReplication,
@@ -112,6 +113,7 @@ fn parse_scenarios(raw: &str) -> Result<Vec<ScenarioKind>, String> {
         ]),
         "security" => Ok(vec![
             ScenarioKind::OidcStsAuth,
+            ScenarioKind::PostObjectSts,
             ScenarioKind::BucketNotification,
             ScenarioKind::AuditLogging,
         ]),
