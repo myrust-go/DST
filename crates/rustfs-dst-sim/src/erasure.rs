@@ -238,6 +238,86 @@ pub fn reconstruct(
     Ok(out)
 }
 
+/// Successful byte-range read. `status` is 200 for the full object and 206 only
+/// after reconstruction has already succeeded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedRange {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+/// Decode `data_shards + parity_shards` optional shard slots.
+///
+/// A `None` slot is a missing shard. When `parity_shards == 0` every data shard
+/// is required: a missing slot is an error. Callers must not substitute zeros
+/// and return `Ok` (the failure mode tracked as rustfs/rustfs#9764).
+pub fn decode_data(
+    shards: &[Option<Vec<u8>>],
+    data_shards: usize,
+    parity_shards: usize,
+    orig_len: usize,
+) -> Result<Vec<u8>, ErasureError> {
+    if data_shards == 0 || shards.len() < data_shards + parity_shards {
+        return Err(ErasureError::InsufficientShards {
+            needed: data_shards + parity_shards,
+            available: shards.len(),
+        });
+    }
+    if parity_shards == 0 {
+        let missing = shards
+            .iter()
+            .take(data_shards)
+            .filter(|s| s.is_none())
+            .count();
+        if missing > 0 {
+            return Err(ErasureError::InsufficientShards {
+                needed: data_shards,
+                available: data_shards - missing,
+            });
+        }
+    }
+    let available: Vec<(usize, Vec<u8>)> = shards
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, shard)| shard.as_ref().map(|bytes| (idx, bytes.clone())))
+        .collect();
+    reconstruct(&available, data_shards, parity_shards, orig_len)
+}
+
+/// Reconstruct then slice. A missing shard that cannot be rebuilt returns
+/// `Err` and never a 206 body.
+pub fn read_range(
+    shards: &[Option<Vec<u8>>],
+    data_shards: usize,
+    parity_shards: usize,
+    orig_len: usize,
+    start: usize,
+    end: usize,
+) -> Result<DecodedRange, ErasureError> {
+    let full = decode_data(shards, data_shards, parity_shards, orig_len)?;
+    if start > end || end > full.len() {
+        return Err(ErasureError::InsufficientShards {
+            needed: end,
+            available: full.len(),
+        });
+    }
+    let body = full[start..end].to_vec();
+    let status = if start == 0 && end == full.len() {
+        200
+    } else {
+        206
+    };
+    Ok(DecodedRange { status, body })
+}
+
+/// HTTP status for a range read. Errors are 500, never 206.
+pub fn range_http_status(result: &Result<DecodedRange, ErasureError>) -> u16 {
+    match result {
+        Ok(decoded) => decoded.status,
+        Err(_) => 500,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,5 +344,37 @@ mod tests {
             .collect();
         let recovered3x2 = reconstruct(&parity_only, 3, 3, payload.len()).unwrap();
         assert_eq!(recovered3x2, payload);
+    }
+
+    #[test]
+    fn ec0_missing_data_shard_fails_closed_and_range_is_not_206() {
+        let payload = b"ec0-range-body-0123456789".to_vec();
+        let encoded = encode(&payload, 4, 0).unwrap();
+        let mut slots: Vec<Option<Vec<u8>>> = encoded.into_iter().map(|s| Some(s.bytes)).collect();
+        let intact = read_range(&slots, 4, 0, payload.len(), 4, 9).unwrap();
+        assert_eq!(intact.status, 206);
+        assert_eq!(intact.body, payload[4..9]);
+
+        slots[2] = None;
+        let decoded = decode_data(&slots, 4, 0, payload.len());
+        assert!(decoded.is_err());
+        let ranged = read_range(&slots, 4, 0, payload.len(), 0, 4);
+        assert!(ranged.is_err());
+        assert_ne!(range_http_status(&ranged), 206);
+        assert_eq!(range_http_status(&ranged), 500);
+    }
+
+    #[test]
+    fn ec1_rebuilds_one_missing_shard_and_fails_closed_past_parity() {
+        let payload: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(9)).collect();
+        let encoded = encode(&payload, 2, 1).unwrap();
+        let mut slots: Vec<Option<Vec<u8>>> = encoded.into_iter().map(|s| Some(s.bytes)).collect();
+        slots[0] = None;
+        let recovered = decode_data(&slots, 2, 1, payload.len()).unwrap();
+        assert_eq!(recovered, payload);
+        slots[1] = None;
+        assert!(decode_data(&slots, 2, 1, payload.len()).is_err());
+        let ranged = read_range(&slots, 2, 1, payload.len(), 0, 8);
+        assert_ne!(range_http_status(&ranged), 206);
     }
 }

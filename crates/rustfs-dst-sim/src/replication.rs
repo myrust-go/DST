@@ -425,6 +425,8 @@ struct ReplObject {
     sha256: String,
     status: ReplStatus,
     tags: BTreeMap<String, String>,
+    /// Target STS credential. Dropping this field is rustfs/rustfs#6826.
+    session_token: String,
 }
 
 #[derive(Clone, Debug)]
@@ -459,6 +461,11 @@ pub async fn run_bucket_replication_scenario(
         async fn handle(&self, _from: &str, request: RpcFrame) -> Result<RpcFrame, NetError> {
             let mut obj: ReplObject = serde_json::from_slice(&request.payload)
                 .map_err(|e| NetError::Io(e.to_string()))?;
+            if obj.session_token != "sts-session-rustfs" {
+                return Err(NetError::Io(
+                    "target client dropped x-amz-security-token".to_string(),
+                ));
+            }
             if obj.status == ReplStatus::Replica {
                 // Replicating a REPLICA back must be rejected to prevent ping-pong loops!
                 *self.loop_flag.lock().unwrap() = true;
@@ -495,41 +502,61 @@ pub async fn run_bucket_replication_scenario(
     let mut pending_queue: Vec<ReplObject> = Vec::new();
     let mut ops = 0u64;
 
-    let mut put_source =
-        |key: &str, generation: u64, is_dm: bool, payload: Vec<u8>| -> ReplObject {
-            let sha = sha256_hex(&payload);
-            let matches =
-                key.starts_with(&rule.prefix) && (!is_dm || rule.replicate_delete_markers);
-            let obj = ReplObject {
-                key: key.to_string(),
-                version_id: rng.gen_uuid_v4().to_string(),
-                generation,
-                is_delete_marker: is_dm,
-                payload,
-                sha256: sha,
-                status: if matches {
-                    ReplStatus::Pending
-                } else {
-                    ReplStatus::Completed
-                },
-                tags: BTreeMap::new(),
-            };
-            source_store.insert(key.to_string(), obj.clone());
-            if matches {
-                pending_queue.push(obj.clone());
-            }
-            obj
+    let mut put_source = |key: &str,
+                          generation: u64,
+                          is_dm: bool,
+                          payload: Vec<u8>,
+                          replicate_deletes: bool|
+     -> ReplObject {
+        let sha = sha256_hex(&payload);
+        let matches = key.starts_with(&rule.prefix)
+            && (!is_dm || (replicate_deletes && rule.replicate_delete_markers));
+        let obj = ReplObject {
+            key: key.to_string(),
+            version_id: rng.gen_uuid_v4().to_string(),
+            generation,
+            is_delete_marker: is_dm,
+            payload,
+            sha256: sha,
+            status: if matches {
+                ReplStatus::Pending
+            } else {
+                ReplStatus::Completed
+            },
+            tags: BTreeMap::new(),
+            session_token: "sts-session-rustfs".to_string(),
         };
+        source_store.insert(key.to_string(), obj.clone());
+        if matches {
+            pending_queue.push(obj.clone());
+        }
+        obj
+    };
 
     // 1. Write matching objects, a non-matching object, and an overwrite on same key.
     let v1_bytes = b"prod-order-v1-payload".to_vec();
     let v2_bytes = b"prod-order-v2-latest-payload".to_vec();
-    let obj_v1 = put_source("prod/orders/1", 1, false, v1_bytes);
-    let obj_v2 = put_source("prod/orders/1", 2, false, v2_bytes.clone());
-    let _excluded = put_source("scratch/temp.bin", 1, false, b"do-not-replicate".to_vec());
-    let _dm = put_source("prod/orders/deleted", 1, false, b"to-be-deleted".to_vec());
-    let _dm2 = put_source("prod/orders/deleted", 2, true, Vec::new());
-    ops += 5;
+    let obj_v1 = put_source("prod/orders/1", 1, false, v1_bytes, true);
+    let obj_v2 = put_source("prod/orders/1", 2, false, v2_bytes.clone(), true);
+    let _excluded = put_source(
+        "scratch/temp.bin",
+        1,
+        false,
+        b"do-not-replicate".to_vec(),
+        true,
+    );
+    let _dm = put_source(
+        "prod/orders/deleted",
+        1,
+        false,
+        b"to-be-deleted".to_vec(),
+        true,
+    );
+    let _dm2 = put_source("prod/orders/deleted", 2, true, Vec::new(), true);
+    // G14: ReplicateDelete disabled must not place a delete marker on the target.
+    let _keep = put_source("prod/orders/keep", 1, false, b"keep-body".to_vec(), true);
+    let _keep_dm = put_source("prod/orders/keep", 2, true, Vec::new(), false);
+    ops += 7;
 
     // 2. Simulate target outage + packet loss during first replication attempt.
     net.set_node_down("target", true);
@@ -657,6 +684,28 @@ pub async fn run_bucket_replication_scenario(
         replica_requeue_blocked && !*target_loop_triggered.lock().unwrap(),
         json!({}),
     );
+    let tokens_kept = target_snap
+        .values()
+        .all(|obj| obj.session_token == "sts-session-rustfs");
+    let keep = target_snap.get("prod/orders/keep");
+    let delete_suppressed = keep.is_some_and(|obj| !obj.is_delete_marker && obj.generation == 1);
+    probes.always(
+        "bucket_replication.target_keeps_session_token",
+        tokens_kept,
+        json!({}),
+    );
+    probes.always(
+        "bucket_replication.disabled_delete_replication_does_not_delete_target",
+        delete_suppressed,
+        json!({"target_gen": keep.map(|obj| obj.generation)}),
+    );
+    if !tokens_kept || !delete_suppressed {
+        oracle.record_violation(
+            "bucket_replication_sts_or_delete_flag",
+            "prod/orders/keep",
+            "target dropped the session token or applied a delete while ReplicateDelete was off",
+        );
+    }
 
     trace.push(format!("bucket_repl:replicated_keys={}", target_snap.len()));
     ops
