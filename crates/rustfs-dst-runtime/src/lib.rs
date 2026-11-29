@@ -76,9 +76,10 @@ impl SimNodeEnv {
         let disks = (1..=drives_per_node)
             .map(|idx| {
                 let disk_id = format!("{node_id}:data{idx}");
-                Arc::new(SimDiskIo::new(
+                Arc::new(SimDiskIo::with_clock(
                     disk_id.clone(),
                     rng.fork(&format!("disk:{disk_id}")),
+                    clock.clone(),
                 ))
             })
             .collect();

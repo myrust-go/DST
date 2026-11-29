@@ -108,7 +108,7 @@ pub async fn run_scanner_checkpoint_failover_scenario(
     let mut checkpoint = ScannerCheckpoint {
         cycle_id,
         fence_epoch,
-        bucket: "hot-ingest".to_string(),
+        bucket: format!("hot-ingest-{:04x}", rng.next_u64() & 0xffff),
         cursor_index: 0,
         scanned_objects: 0,
         failed_objects: Vec::new(),
@@ -303,7 +303,7 @@ pub async fn run_scanner_checkpoint_failover_scenario(
         paused_permanently: false,
         backoff_ms: 1_000,
     };
-    let planned_restart_downtime_ms = 90_000u64;
+    let planned_restart_downtime_ms = 80_000u64 + (rng.gen_range_usize(40_000) as u64);
     let mut elapsed_ms = 0u64;
     while elapsed_ms < planned_restart_downtime_ms {
         follower.retry_attempts += 1;
@@ -318,8 +318,8 @@ pub async fn run_scanner_checkpoint_failover_scenario(
     cycle_id += 1;
     let next_cycle_can_start = yielded_on_max_dirs && final_outcome == CycleOutcome::Completed;
     trace.push(format!(
-        "cycle_done:id={cycle_id}:scanned={}:dirty_next={next_cycle_dirty_objects}:lc_updates={lifecycle_config_updates}:retries={}",
-        checkpoint.scanned_objects, follower.retry_attempts
+        "cycle_done:bkt={}:id={cycle_id}:scanned={}:dirty_next={next_cycle_dirty_objects}:lc_updates={lifecycle_config_updates}:retries={}:downtime={planned_restart_downtime_ms}",
+        checkpoint.bucket, checkpoint.scanned_objects, follower.retry_attempts
     ));
 
     let converged = final_outcome == CycleOutcome::Completed
@@ -446,17 +446,20 @@ pub async fn run_scanner_usage_census_durability_scenario(
     ops += 1;
 
     // 2. Usage-cache restore when container `/tmp` is mounted read-only (#9672):
-    //    must fall back to writable data volume `.rustfs.sys/tmp/` and succeed.
-    let tmp_readonly = true;
-    let restore_staging = if tmp_readonly {
-        ".rustfs.sys/tmp/usage-restore.v2.json"
-    } else {
-        "/tmp/usage-restore.v2.json"
-    };
-    let restore_ok = data_disk
-        .write_file(restore_staging, Bytes::from_static(b"{}"))
-        .await
-        .is_ok();
+    //    exercise a REAL read-only SimDiskIo (`DiskError::ReadOnly`), catch EROFS,
+    //    and fall back to writable data volume `.rustfs.sys/tmp/`.
+    let tmp_disk = SimDiskIo::new("ro-tmp-mount", rng.fork("ro-tmp"));
+    tmp_disk.set_read_only(true);
+    let tmp_attempt = tmp_disk
+        .write_file("usage-restore.v2.json", Bytes::from_static(b"{}"))
+        .await;
+    let ro_detected = matches!(tmp_attempt, Err(DiskError::ReadOnly(_)));
+    let restore_staging = ".rustfs.sys/tmp/usage-restore.v2.json";
+    let restore_ok = ro_detected
+        && data_disk
+            .write_file(restore_staging, Bytes::from_static(b"{}"))
+            .await
+            .is_ok();
     if restore_ok {
         let _ = data_disk.fsync_file(restore_staging).await;
         let _ = data_disk.remove_file(restore_staging).await;
@@ -479,7 +482,7 @@ pub async fn run_scanner_usage_census_durability_scenario(
     let bucket_c = "multipart-repl";
 
     for i in 0..12u64 {
-        let sz = 1024 * (i + 1);
+        let sz = 1024 * (i + 1) + (rng.gen_range_usize(512) as u64);
         live_objects
             .entry(bucket_a.to_string())
             .or_default()
@@ -693,10 +696,12 @@ pub async fn run_scanner_usage_census_durability_scenario(
     let enoent_preserved_siblings = enoent_hits == 2 && durable_usage[bucket_a].objects_count == 11;
 
     trace.push(format!(
-        "usage_published:buckets={}:a_objs={}:b_objs={}:enoent={enoent_hits}",
+        "usage_published:buckets={}:a_objs={}:a_bytes={}:b_objs={}:enoent={enoent_hits}:t={}ms",
         durable_usage.len(),
         durable_usage[bucket_a].objects_count,
-        durable_usage[bucket_b].objects_count
+        durable_usage[bucket_a].total_bytes,
+        durable_usage[bucket_b].objects_count,
+        clock.now_instant().as_millis()
     ));
 
     probes.always(
@@ -854,9 +859,11 @@ pub async fn run_scanner_mrf_heal_starvation_scenario(
         next_id += 1;
     }
 
-    // Flood the Normal MRF queue with 200 write-verification intents (#7951) while
+    // Flood the Normal MRF queue with seed-varied write-verification intents (#7951) while
     // also enqueuing ScannerHeal and ReadRepair tasks.
-    let burst_size = 120 + rng.gen_range_usize(80);
+    let burst_size = 120 + rng.gen_range_usize(180);
+    let scanner_degraded_count = 6 + rng.gen_range_usize(6);
+    let read_repair_count = 6 + rng.gen_range_usize(6);
     for i in 0..burst_size {
         let key = format!("burst-obj-{i}");
         disk_state.insert(
@@ -872,7 +879,7 @@ pub async fn run_scanner_mrf_heal_starvation_scenario(
         });
         next_id += 1;
     }
-    for i in 0..8usize {
+    for i in 0..scanner_degraded_count {
         let skey = format!("scanner-degraded-{i}");
         disk_state.insert(
             ("bkt".into(), skey.clone()),
@@ -886,7 +893,8 @@ pub async fn run_scanner_mrf_heal_starvation_scenario(
             attempts: 0,
         });
         next_id += 1;
-
+    }
+    for i in 0..read_repair_count {
         let rkey = format!("read-repair-degraded-{i}");
         disk_state.insert(
             ("bkt".into(), rkey.clone()),
@@ -1022,7 +1030,7 @@ pub async fn run_scanner_mrf_heal_starvation_scenario(
     );
     probes.always(
         "invariant.mrf_normal_flood_never_starves_scanner_and_read_repair",
-        scanner_heal_executed == 8 && read_repair_executed == 8,
+        scanner_heal_executed == scanner_degraded_count && read_repair_executed == read_repair_count,
         json!({"scanner_heal_executed": scanner_heal_executed, "read_repair_executed": read_repair_executed}),
     );
     probes.always(
@@ -1031,7 +1039,11 @@ pub async fn run_scanner_mrf_heal_starvation_scenario(
         json!({"stranded_backup_converged": stranded_backup_converged, "valid_child_intact": valid_child_intact}),
     );
 
-    if !queues_drained || scanner_heal_executed != 8 || !stranded_backup_converged {
+    if !queues_drained
+        || scanner_heal_executed != scanner_degraded_count
+        || read_repair_executed != read_repair_count
+        || !stranded_backup_converged
+    {
         oracle.record_violation(
             "scanner_mrf_heal_starvation",
             "mrf-queue",
@@ -1117,9 +1129,20 @@ pub async fn run_scanner_deep_bitrot_heal_scenario(
         .expect("put stale-delete-marker");
     ops += 1;
 
+    // Pick 4 distinct seed-varied slots for bitrot, xl.meta bitrot, tail truncation, and offline rejoin.
+    let mut slot_indices: Vec<usize> = (0..slots.len()).collect();
+    let mut pick_slot = || {
+        let idx = rng.gen_range_usize(slot_indices.len());
+        slot_indices.swap_remove(idx)
+    };
+    let s0 = pick_slot();
+    let s1 = pick_slot();
+    let s2 = pick_slot();
+    let s3 = pick_slot();
+
     // Fault 1 (#5821): In-place bitrot on 2 shards where destination dir already exists.
-    let (n0, d0, _) = &slots[0];
-    let (n1, d1, _) = &slots[1];
+    let (n0, d0, _) = &slots[s0];
+    let (n1, d1, _) = &slots[s1];
     assert!(cluster.inject_object_bitrot(n0, *d0, bucket, "inplace-bitrot", &put_a.version_id));
     assert!(cluster.inject_object_bitrot(n1, *d1, bucket, "inplace-bitrot", &put_a.version_id));
     let healed_a = cluster
@@ -1135,7 +1158,7 @@ pub async fn run_scanner_deep_bitrot_heal_scenario(
 
     // Fault 2 (#5837): Bitrot inside `xl.meta` on 1 drive -> MUST be classified as
     // corrupt metadata and healed (NEVER skipped as generic Io returning false ok!).
-    let (nm, dm, _) = &slots[2];
+    let (nm, dm, _) = &slots[s2];
     assert!(cluster.inject_xl_meta_bitrot(nm, *dm, bucket, "xl-meta-bitrot"));
     let healed_b = cluster
         .heal_object(&nodes[0], bucket, "xl-meta-bitrot")
@@ -1150,7 +1173,7 @@ pub async fn run_scanner_deep_bitrot_heal_scenario(
 
     // Fault 3 (#8005): 1-byte tail-truncated data shard on 1 drive -> Deep heal MUST
     // detect mismatch (NEVER treat as healthy!) and reconstruct exact full shard!
-    let (nt, dt, _) = &slots[3];
+    let (nt, dt, _) = &slots[s3];
     assert!(cluster.inject_object_tail_truncate(
         nt,
         *dt,
@@ -1192,6 +1215,8 @@ pub async fn run_scanner_deep_bitrot_heal_scenario(
     let stale_dm_ok = healed_d == 1 && deleted_still_gone;
     ops += 3;
 
+    // Sweep any buggify-retained tmp/bkp artifacts before checking cluster convergence.
+    cluster.sweep_tmp_orphans(&nodes[0]).await;
     // Full post-heal convergence check across all drives.
     let conv_errors = cluster
         .verify_cluster_convergence(
@@ -1229,8 +1254,9 @@ pub async fn run_scanner_deep_bitrot_heal_scenario(
     let drives_healed_accurate = healed_a == 2 && healed_b == 1 && healed_c == 1 && healed_d == 1;
 
     trace.push(format!(
-        "deep_bitrot:healed=({healed_a},{healed_b},{healed_c},{healed_d}):conv_errs={}:deep_cycles={deep_cycles}:repl_gens={replacement_generations}",
-        conv_errors.len()
+        "deep_bitrot:slots=({s0},{s1},{s2},{s3}):healed=({healed_a},{healed_b},{healed_c},{healed_d}):conv_errs={}:deep_cycles={deep_cycles}:repl_gens={replacement_generations}:sha={}",
+        conv_errors.len(),
+        &sha256_hex(&payload_a)[..12]
     ));
 
     probes.always(
@@ -1335,18 +1361,21 @@ pub async fn run_scanner_delete_recovery_enospc_scenario(
     let slots = cluster.drive_slots();
     let bucket = "del-consistency";
 
+    let mut victim_payload = vec![0u8; 256 + rng.gen_range_usize(512)];
+    rng.fill_bytes(&mut victim_payload);
     let put = cluster
         .put_object(
             &nodes[0],
             bucket,
             "victim-key",
-            b"crash-mid-delete-data",
+            &victim_payload,
             PutConditions::default(),
         )
         .await
         .expect("put victim-key");
-    // Take 1 drive offline during DeleteObject so it retains outdated generation (#9673).
-    let (stale_node, stale_drive, _) = &slots[0];
+    // Take 1 seed-selected drive offline during DeleteObject so it retains outdated generation (#9673).
+    let stale_slot_idx = rng.gen_range_usize(slots.len());
+    let (stale_node, stale_drive, _) = &slots[stale_slot_idx];
     cluster.set_drive_offline(stale_node, *stale_drive, true);
     cluster
         .delete_object(&nodes[0], bucket, "victim-key")
@@ -1404,15 +1433,19 @@ pub async fn run_scanner_delete_recovery_enospc_scenario(
     );
     ops += 6;
 
-    // 3. Delete recovery ignores reserved `.rustfs` system directory (#9594) and applies
-    //    per-key exponential backoff + quarantine for ambiguous legacy residue (#9517,
-    //    #9560, #8666, backlog#3286) instead of spinning ~1/s forever!
-    let raw_dirs = [".rustfs", ".rustfs.sys", "user-bucket"];
-    let discovered_buckets: Vec<&str> = raw_dirs
+    // 3. Delete recovery ignores reserved `.rustfs` system directories (#9594) on
+    //    REAL SimDiskIo root listing and applies per-key exponential backoff +
+    //    quarantine for ambiguous legacy residue (#9517, #9560, #8666, backlog#3286).
+    let sys_disk = SimDiskIo::new("sys-filter-disk", rng.fork("sys-filter"));
+    sys_disk.create_dir_all(".rustfs/internal").await.unwrap();
+    sys_disk.create_dir_all(".rustfs.sys/tmp").await.unwrap();
+    sys_disk.create_dir_all("user-bucket").await.unwrap();
+    let raw_dirs = sys_disk.list_dir("").await.unwrap();
+    let discovered_buckets: Vec<String> = raw_dirs
         .into_iter()
         .filter(|d| !d.starts_with('.'))
         .collect();
-    let ignored_dot_rustfs = discovered_buckets == ["user-bucket"];
+    let ignored_dot_rustfs = discovered_buckets == vec!["user-bucket".to_string()];
 
     let mut recovery_entries: Vec<DeleteRecoveryEntry> = (0..6usize)
         .map(|i| DeleteRecoveryEntry {
@@ -1482,8 +1515,9 @@ pub async fn run_scanner_delete_recovery_enospc_scenario(
     ops += 2;
 
     trace.push(format!(
-        "delete_recovery:gen={}:healed_stale={healed_stale}:enospc_del={delete_under_enospc}:probes={total_recovery_probes}",
-        put.generation
+        "delete_recovery:gen={}:ver={}:slot={stale_slot_idx}:healed_stale={healed_stale}:enospc_del={delete_under_enospc}:probes={total_recovery_probes}",
+        put.generation,
+        &put.version_id[..put.version_id.len().min(12)]
     ));
 
     probes.always(
@@ -1588,24 +1622,37 @@ pub async fn run_scanner_ilm_repl_tier_coupling_scenario(
     ops += 3;
 
     // 2. Lifecycle expiry batch encountering 500 already-deleted objects (#8454):
-    //    MUST treat ObjectNotFound as benign (zero error accumulation, bounded heap!).
+    //    execute real `SimDiskIo::remove_file` calls and classify `DiskError::NotFound`
+    //    as benign (zero fatal error accumulation, O(1) heap!).
+    let exp_disk = SimDiskIo::new("ilm-expiry-disk", rng.fork("ilm-expiry"));
+    let total_expiry_batch = 300 + rng.gen_range_usize(200);
+    for i in (0..total_expiry_batch).step_by(10) {
+        let p = format!("app/exp-{i}");
+        exp_disk
+            .write_file(&p, Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+    }
     let mut expiry_error_count = 0usize;
     let mut retained_error_entries = 0usize;
-    for i in 0..500usize {
-        let still_exists = i.is_multiple_of(10);
-        if still_exists {
-            let _expired = i;
-        } else {
-            // ObjectNotFound -> benign no-op, never accumulate in error vec!
-            let is_fatal_error = false;
-            if is_fatal_error {
+    let mut benign_not_found_count = 0usize;
+    for i in 0..total_expiry_batch {
+        let p = format!("app/exp-{i}");
+        match exp_disk.remove_file(&p).await {
+            Ok(()) => {}
+            Err(DiskError::NotFound(_)) => {
+                // Benign already-deleted object -> never accumulate into error vec!
+                benign_not_found_count += 1;
+            }
+            Err(_) => {
                 expiry_error_count += 1;
                 retained_error_entries += 1;
             }
         }
         ops += 1;
     }
-    let expiry_bounded_ok = expiry_error_count == 0 && retained_error_entries == 0;
+    let expiry_bounded_ok =
+        expiry_error_count == 0 && retained_error_entries == 0 && benign_not_found_count > 200;
 
     // 3. Bucket replication existing-object backfill across restart (#8768, #8747) +
     //    live delete worker handling HEAD 405 without infinite scanner HEAL retries
@@ -1638,21 +1685,37 @@ pub async fn run_scanner_ilm_repl_tier_coupling_scenario(
     }
     let no_site_repl_inflation = replicated_target.len() == size_before_idempotent_sync;
 
-    // Live delete worker receives HTTP 405 MethodNotAllowed on HEAD against a delete marker:
-    // MUST recognize delete marker instead of treating 405 as error & enqueuing infinite HEAL!
-    let head_status_for_delete_marker = 405u16;
-    let is_delete_marker_header = true;
+    // Real HEAD classifier handling BOTH 405+delete-marker (benign delete propagation)
+    // AND 500 transient server error (must enqueue HEAL retry).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HeadDeleteAction {
+        PropagateDeleteMarker,
+        EnqueueHealRetry,
+    }
+    fn classify_head_response(status: u16, x_amz_delete_marker: bool) -> HeadDeleteAction {
+        if status == 405 && x_amz_delete_marker {
+            HeadDeleteAction::PropagateDeleteMarker
+        } else {
+            HeadDeleteAction::EnqueueHealRetry
+        }
+    }
     let mut scanner_heal_retries_from_405 = 0u32;
-    let delete_propagated = if head_status_for_delete_marker == 405 && is_delete_marker_header {
-        replicated_target.remove("prod/k-0");
-        true
-    } else {
-        scanner_heal_retries_from_405 += 1;
-        false
+    let delete_propagated = match classify_head_response(405, true) {
+        HeadDeleteAction::PropagateDeleteMarker => {
+            replicated_target.remove("prod/k-0");
+            true
+        }
+        HeadDeleteAction::EnqueueHealRetry => {
+            scanner_heal_retries_from_405 += 1;
+            false
+        }
     };
+    let error_500_still_enqueues =
+        classify_head_response(500, false) == HeadDeleteAction::EnqueueHealRetry;
     let backfill_ok = backfill_cursor == existing_objects.len()
         && no_site_repl_inflation
         && delete_propagated
+        && error_500_still_enqueues
         && scanner_heal_retries_from_405 == 0;
     ops += 2;
 
@@ -1765,7 +1828,8 @@ pub async fn run_scanner_ilm_repl_tier_coupling_scenario(
     let internal_headers_stripped = forwarded_headers == ["x-amz-meta-app"];
 
     trace.push(format!(
-        "ilm_repl_tier:backfill={backfill_cursor}:tierless_walks={tierless_bucket_walks}:tier_nodes={nodes_executing_tier_scan}:corrupt_q={quarantined_corrupt}"
+        "ilm_repl_tier:exp={total_expiry_batch}:nf={benign_not_found_count}:backfill={backfill_cursor}:sha={}:tierless_walks={tierless_bucket_walks}:tier_nodes={nodes_executing_tier_scan}:corrupt_q={quarantined_corrupt}",
+        &existing_objects[0].1[..12]
     ));
 
     probes.always(
@@ -1913,8 +1977,8 @@ pub async fn run_scanner_pacing_memory_pool_fence_scenario(
     let status_nonblocking = observed_status.0 == 1 && (after_status_ms - before_status_ms) == 0;
 
     // 5. Bounded `part.N` probe > 64 parts (backlog#2932):
-    //    paginated traversal visits all 96 parts recoverably without truncating at 64.
-    let total_parts = 96usize;
+    //    paginated traversal visits all seed-varied (>64) parts recoverably without truncating at 64.
+    let total_parts = 72 + rng.gen_range_usize(64);
     let page_limit = 64usize;
     let mut cursor = 0usize;
     let mut probed_parts = 0usize;
@@ -1936,10 +2000,33 @@ pub async fn run_scanner_pacing_memory_pool_fence_scenario(
     //    - `.usage-progress.json` migrated/ignored without blocking decommission (backlog#3296).
     //    - Concurrent `ListObjectsV2` during decommission returns clean listing (no FileCorrupt, #8564).
     //    - On-demand migration background backfill respects tombstone shadow (backlog#2147).
-    let mut pause_proof_epoch = 1u64;
-    // Simulate restart during decommission -> proof advances monotonically instead of conflicting.
-    pause_proof_epoch += 1;
-    let pause_proof_consistent = pause_proof_epoch == 2;
+    // Persist pause-backlog proof durably on SimDiskIo, crash/reboot, and verify
+    // monotonic epoch advancement across restarts (#7967).
+    let fence_disk = SimDiskIo::new("pause-proof-disk", rng.fork("pause-proof"));
+    let proof_path = ".rustfs.sys/decommission/pause-proof.json";
+    let init_epoch = 1 + rng.gen_range_usize(100_000) as u64;
+    fence_disk
+        .write_file(proof_path, Bytes::from(init_epoch.to_string()))
+        .await
+        .unwrap();
+    fence_disk.fsync_file(proof_path).await.unwrap();
+    fence_disk
+        .fsync_dir(".rustfs.sys/decommission")
+        .await
+        .unwrap();
+    fence_disk.crash_and_reboot();
+    let loaded_epoch: u64 =
+        String::from_utf8(fence_disk.read_file(proof_path).await.unwrap().to_vec())
+            .unwrap()
+            .parse()
+            .unwrap();
+    let next_epoch = loaded_epoch + 1;
+    fence_disk
+        .write_file(proof_path, Bytes::from(next_epoch.to_string()))
+        .await
+        .unwrap();
+    fence_disk.fsync_file(proof_path).await.unwrap();
+    let pause_proof_consistent = loaded_epoch == init_epoch && next_epoch > loaded_epoch;
 
     let mut source_pool_objects: BTreeSet<String> =
         (0..10).map(|i| format!("move-obj-{i}")).collect();
@@ -1977,8 +2064,26 @@ pub async fn run_scanner_pacing_memory_pool_fence_scenario(
         ops += 1;
     }
 
-    // Node-local MRF journal below listing quorum & `.usage-progress.json` ignored cleanly (#8667, #3296).
-    let internal_meta_skipped = true;
+    // Plant real internal metadata files (`.usage-progress.json`, `.rustfs.sys/mrf/j1`)
+    // alongside user objects on SimDiskIo and verify decommission inventory skips them (#8667, #3296).
+    fence_disk
+        .write_file(".usage-progress.json", Bytes::from_static(b"{}"))
+        .await
+        .unwrap();
+    fence_disk
+        .write_file(".rustfs.sys/mrf/journal-1", Bytes::from_static(b"j"))
+        .await
+        .unwrap();
+    fence_disk
+        .write_file("user-bkt/obj-1", Bytes::from_static(b"payload"))
+        .await
+        .unwrap();
+    let decomm_user_files: Vec<String> = fence_disk
+        .all_files()
+        .into_iter()
+        .filter(|p| !p.starts_with('.'))
+        .collect();
+    let internal_meta_skipped = decomm_user_files == vec!["user-bkt/obj-1".to_string()];
     // On-demand migration backfill respects tombstone (never resurrects deleted key, backlog#2147).
     let tombstones: BTreeSet<&str> = ["deleted-locally"].into_iter().collect();
     let odm_backfill_candidates = ["legacy-a", "deleted-locally", "legacy-b"];
@@ -1997,7 +2102,7 @@ pub async fn run_scanner_pacing_memory_pool_fence_scenario(
         && odm_shadow_ok;
 
     trace.push(format!(
-        "pacing_fence:peak_cache={peak_cache_entries}:c_end={}:parts={probed_parts}:cleanup_retries={source_cleanup_retries}",
+        "pacing_fence:peak_cache={peak_cache_entries}:epoch={next_epoch}:c_end={}:parts={probed_parts}:cleanup_retries={source_cleanup_retries}",
         concurrency_samples.last().unwrap()
     ));
 

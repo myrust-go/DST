@@ -12,18 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Integration test suite proving determinism and invariant preservation across
-//! all 33 RustFS DST scenarios (7 core + 19 enterprise + 7 scanner chaos) and
+//! Integration test suite proving determinism, seed diversity, oracle
+//! mutation sensitivity, and invariant preservation across all 39 RustFS DST
+//! scenarios (10 core + 20 enterprise + 7 scanner chaos + 2 composite) and
 //! official topologies (`4x4`, `3x2`, `4x2`).
 
+use rustfs_dst_sim::advanced::run_oracle_mutation_self_tests;
 use rustfs_dst_sim::scenarios::{ScenarioKind, run_scenario};
 use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
-fn all_35_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 35);
-    assert_eq!(ScenarioKind::CORE.len(), 7);
-    assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
+fn all_39_scenarios_pass_across_4x4_3x2_and_4x2() {
+    assert_eq!(ScenarioKind::ALL.len(), 39);
+    assert_eq!(ScenarioKind::CORE.len(), 10);
+    assert_eq!(ScenarioKind::ENTERPRISE.len(), 20);
     assert_eq!(ScenarioKind::SCANNER.len(), 7);
     assert_eq!(ScenarioKind::COMPOSITE.len(), 2);
 
@@ -54,10 +56,37 @@ fn turmoil_tcp_scenario_follows_topology_node_count() {
         "3-node turmoil failed: {:?}",
         three.violations
     );
+    assert!(
+        !four.probes.is_empty(),
+        "turmoil scenario must export CodeProbe coverage metrics"
+    );
     assert_ne!(
         four.trace_sha256, three.trace_sha256,
         "3x2 turmoil reused the 4-node trace"
     );
+}
+
+#[test]
+fn oracle_mutation_self_tests_all_pass() {
+    let results = run_oracle_mutation_self_tests();
+    assert!(results.len() >= 7);
+    for r in results {
+        assert!(r.passed, "self-test {} failed: {}", r.name, r.detail);
+    }
+}
+
+#[test]
+fn distinct_seeds_explore_distinct_traces() {
+    for scenario in ScenarioKind::ALL {
+        let a = run_scenario(scenario, TopologyKind::FourByFour, 101);
+        let b = run_scenario(scenario, TopologyKind::FourByFour, 202);
+        assert!(a.passed, "{scenario} seed=101 failed: {:?}", a.violations);
+        assert!(b.passed, "{scenario} seed=202 failed: {:?}", b.violations);
+        assert_ne!(
+            a.trace_sha256, b.trace_sha256,
+            "scenario {scenario} produced identical trace for seed=101 and seed=202 (seed-invariant!)"
+        );
+    }
 }
 
 #[test]

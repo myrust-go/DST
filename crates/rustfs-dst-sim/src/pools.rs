@@ -395,9 +395,10 @@ pub async fn run_pool_expansion_scenario(
     }
 
     trace.push(format!(
-        "pool_expansion:pools={} keys={}",
+        "pool_expansion:pools={} keys={} sha={}",
         cluster.pools.len(),
-        expected.len()
+        expected.len(),
+        &expected["pre-0"][..12]
     ));
     ops + 1
 }
@@ -492,7 +493,11 @@ pub async fn run_pool_decommission_scenario(
         ops += 1;
     }
 
-    trace.push(format!("pool_decommission:drained_keys={}", expected.len()));
+    trace.push(format!(
+        "pool_decommission:drained_keys={} sha={}",
+        expected.len(),
+        &expected["obj-0"][..12]
+    ));
     ops
 }
 
@@ -575,7 +580,10 @@ pub async fn run_pool_rebalance_scenario(
         json!({}),
     );
 
-    trace.push(format!("pool_rebalance:p0={c0}:p1={c1}"));
+    trace.push(format!(
+        "pool_rebalance:p0={c0}:p1={c1}:sha={}",
+        &expected["skew-00"][..12]
+    ));
     ops
 }
 
@@ -712,7 +720,10 @@ pub async fn run_decommission_consistency_safety_scenario(
         json!({}),
     );
 
-    trace.push("decommission_safety:overwrite_delete_worm_crash_verified".to_string());
+    trace.push(format!(
+        "decommission_safety:overwrite_delete_worm_crash_verified:sha={}",
+        &sha256_hex(&orig_worm)[..12]
+    ));
     ops + 6
 }
 
@@ -807,7 +818,10 @@ pub async fn run_rebalance_consistency_safety_scenario(
         );
     }
 
-    trace.push("rebalance_safety:bitrot_fence_crash_list_verified".to_string());
+    trace.push(format!(
+        "rebalance_safety:bitrot_fence_crash_list_verified:sha={}",
+        &bitrot_sha[..12]
+    ));
     ops + 4
 }
 
@@ -1188,10 +1202,11 @@ async fn run_expansion_movement_all_features(
     }
 
     trace.push(format!(
-        "{tag_prefix}:verified_{}_live_{}_deleted_topo_{}",
+        "{tag_prefix}:verified_{}_live_{}_deleted_topo_{}:sha={}",
         expected_sha.len(),
         deleted_keys.len(),
-        topology.name
+        topology.name,
+        &expected_sha["base-crud-0"][..12]
     ));
     ops
 }

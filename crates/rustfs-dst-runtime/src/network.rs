@@ -15,15 +15,17 @@
 //! Deterministic and production network transport abstractions for RustFS.
 //!
 //! Models RustFS inter-node RPC communication (erasure disk RPCs, distributed
-//! lock RPCs, heal RPCs) with injectable partitions, asymmetric link cuts,
-//! Swizzle-Clog jitter/drops, message delays, and post-apply reply drops.
+//! lock RPCs, heal RPCs) with injectable partitions, non-transitive bridge
+//! partitions, asymmetric link cuts, Swizzle-Clog jitter/drops, message delays,
+//! duplicate delivery, corrupted frames, RPC timeouts with delayed zombie
+//! execution, node pause/freeze, and post-apply reply drops.
 
 use crate::clock::{Clock, SimClock};
 use crate::rng::{RngSource, SimRng};
 use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
@@ -88,7 +90,7 @@ pub trait Network: Send + Sync {
 pub struct LinkFaultProfile {
     /// Drop all packets on this directed link (`from -> to`).
     pub partitioned: bool,
-    /// Probability `[0.0, 1.0]` that a request is dropped before reaching `to`.
+    /// Probability `[0.0, 1.0]` that a request or reply traversing this link is dropped.
     pub drop_prob: f64,
     /// Probability `[0.0, 1.0]` that the response is dropped AFTER `to` executed
     /// the RPC (produces an indeterminate outcome, exercising idempotency & quorum retry).
@@ -97,6 +99,12 @@ pub struct LinkFaultProfile {
     pub min_delay_ms: u64,
     /// Maximum one-way simulated latency in milliseconds.
     pub max_delay_ms: u64,
+    /// Probability `[0.0, 1.0]` that an RPC is delivered twice to `to` (tests idempotency).
+    #[serde(default)]
+    pub duplicate_prob: f64,
+    /// Probability `[0.0, 1.0]` that a frame is corrupted in transit and rejected.
+    #[serde(default)]
+    pub corrupt_prob: f64,
 }
 
 /// Recorded network event for deterministic trace hashing and post-mortem debugging.
@@ -113,7 +121,8 @@ pub struct NetworkTraceEvent {
 struct SimNetworkInner {
     handlers: BTreeMap<NodeId, Arc<dyn RpcHandler>>,
     down_nodes: BTreeSet<NodeId>,
-    links: HashMap<(NodeId, NodeId), LinkFaultProfile>,
+    paused_nodes: BTreeSet<NodeId>,
+    links: BTreeMap<(NodeId, NodeId), LinkFaultProfile>,
     default_profile: LinkFaultProfile,
     trace: Vec<NetworkTraceEvent>,
     seq: u64,
@@ -121,8 +130,10 @@ struct SimNetworkInner {
 
 /// Deterministic in-memory virtual network fabric for RustFS inter-node RPCs.
 ///
-/// Supports symmetric & asymmetric partitions, Swizzle-Clog per-link jitter,
-/// packet drops, node crash isolation, and post-apply reply drops.
+/// Supports symmetric, asymmetric, and non-transitive bridge partitions,
+/// Swizzle-Clog per-link jitter, packet drops, duplicate delivery, frame
+/// corruption, mid-flight crash/partition checks, node pause isolation,
+/// RPC timeouts (including delayed zombie delivery), and post-apply reply drops.
 #[derive(Clone)]
 pub struct SimNetwork {
     inner: Arc<Mutex<SimNetworkInner>>,
@@ -142,7 +153,8 @@ impl SimNetwork {
             inner: Arc::new(Mutex::new(SimNetworkInner {
                 handlers: BTreeMap::new(),
                 down_nodes: BTreeSet::new(),
-                links: HashMap::new(),
+                paused_nodes: BTreeSet::new(),
+                links: BTreeMap::new(),
                 default_profile: LinkFaultProfile::default(),
                 trace: Vec::new(),
                 seq: 0,
@@ -175,38 +187,49 @@ impl SimNetwork {
         inner.links.insert((from.into(), to.into()), profile);
     }
 
-    /// Symmetrically partition two groups of nodes (`group_a` cannot talk to `group_b`).
+    /// Symmetrically partition two groups of nodes (`group_a` cannot talk to `group_b`),
+    /// preserving any existing or default link fault parameters.
     pub fn partition_groups(&self, group_a: &[String], group_b: &[String]) {
         let mut inner = self.inner.lock().expect("SimNetwork lock poisoned");
+        let default = inner.default_profile.clone();
         for a in group_a {
             for b in group_b {
                 inner
                     .links
                     .entry((a.clone(), b.clone()))
-                    .or_default()
+                    .or_insert_with(|| default.clone())
                     .partitioned = true;
                 inner
                     .links
                     .entry((b.clone(), a.clone()))
-                    .or_default()
+                    .or_insert_with(|| default.clone())
                     .partitioned = true;
             }
         }
     }
 
+    /// Create a non-transitive bridge partition (`left` <-> `bridge` <-> `right` allowed,
+    /// while `left` and `right` cannot communicate directly).
+    pub fn partition_bridge(&self, left: &[String], bridge: &[String], right: &[String]) {
+        let _ = bridge;
+        self.partition_groups(left, right);
+    }
+
     /// Create a one-way asymmetric partition (`from -> to` dropped, `to -> from` allowed).
     pub fn partition_one_way(&self, from: impl Into<NodeId>, to: impl Into<NodeId>) {
         let mut inner = self.inner.lock().expect("SimNetwork lock poisoned");
+        let default = inner.default_profile.clone();
         inner
             .links
             .entry((from.into(), to.into()))
-            .or_default()
+            .or_insert(default)
             .partitioned = true;
     }
 
     /// Isolate a single node from all other registered nodes.
     pub fn isolate_node(&self, target: &str) {
         let mut inner = self.inner.lock().expect("SimNetwork lock poisoned");
+        let default = inner.default_profile.clone();
         let peers: Vec<NodeId> = inner
             .handlers
             .keys()
@@ -217,20 +240,21 @@ impl SimNetwork {
             inner
                 .links
                 .entry((target.to_string(), peer.clone()))
-                .or_default()
+                .or_insert_with(|| default.clone())
                 .partitioned = true;
             inner
                 .links
                 .entry((peer, target.to_string()))
-                .or_default()
+                .or_insert_with(|| default.clone())
                 .partitioned = true;
         }
     }
 
-    /// Heal all network partitions and link overrides.
+    /// Heal all network partitions, pauses, and link overrides.
     pub fn heal_all(&self) {
         let mut inner = self.inner.lock().expect("SimNetwork lock poisoned");
         inner.links.clear();
+        inner.paused_nodes.clear();
     }
 
     /// Mark a node as crashed/stopped (`NetError::NodeDown`).
@@ -244,6 +268,24 @@ impl SimNetwork {
         }
     }
 
+    /// Mark a node as frozen/paused (STW GC / SIGSTOP): calls to or from it time out
+    /// without losing volatile memory or disk page cache.
+    pub fn set_node_paused(&self, node_id: impl Into<NodeId>, paused: bool) {
+        let mut inner = self.inner.lock().expect("SimNetwork lock poisoned");
+        let id = node_id.into();
+        if paused {
+            inner.paused_nodes.insert(id);
+        } else {
+            inner.paused_nodes.remove(&id);
+        }
+    }
+
+    /// Check whether a node is currently paused.
+    pub fn is_node_paused(&self, node_id: &str) -> bool {
+        let inner = self.inner.lock().expect("SimNetwork lock poisoned");
+        inner.paused_nodes.contains(node_id)
+    }
+
     /// Check whether a node is currently marked down.
     pub fn is_node_down(&self, node_id: &str) -> bool {
         let inner = self.inner.lock().expect("SimNetwork lock poisoned");
@@ -254,6 +296,62 @@ impl SimNetwork {
     pub fn trace_snapshot(&self) -> Vec<NetworkTraceEvent> {
         let inner = self.inner.lock().expect("SimNetwork lock poisoned");
         inner.trace.clone()
+    }
+
+    /// Send an RPC with an explicit simulated timeout.
+    ///
+    /// When `allow_zombie_delivery` is `true` and the call times out while the
+    /// request is already in flight on a congested link, the underlying remote
+    /// RPC continues executing asynchronously in the background (modeling a real
+    /// TCP/gRPC timeout where the server still applies the delayed mutation).
+    pub async fn call_with_timeout(
+        &self,
+        from: &str,
+        to: &str,
+        request: RpcFrame,
+        timeout: Duration,
+        allow_zombie_delivery: bool,
+    ) -> Result<RpcFrame, NetError> {
+        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        let method = request.method.clone();
+        let net = self.clone();
+        let from_s = from.to_string();
+        let to_s = to.to_string();
+
+        if allow_zombie_delivery {
+            let from_c = from_s.clone();
+            let to_c = to_s.clone();
+            let rpc_task = tokio::spawn(async move { net.call(&from_c, &to_c, request).await });
+            let timer = self.clock.sleep(timeout);
+            tokio::pin!(timer);
+            tokio::select! {
+                biased;
+                res = rpc_task => res.map_err(|e| NetError::Io(e.to_string()))?,
+                _ = &mut timer => {
+                    self.record(&from_s, &to_s, &method, "timeout_zombie_inflight");
+                    Err(NetError::Timeout {
+                        from: from_s,
+                        to: to_s,
+                        timeout_ms,
+                    })
+                }
+            }
+        } else {
+            let rpc_fut = self.call(from, to, request);
+            let timer = self.clock.sleep(timeout);
+            tokio::select! {
+                biased;
+                res = rpc_fut => res,
+                _ = timer => {
+                    self.record(from, to, &method, "timeout");
+                    Err(NetError::Timeout {
+                        from: from.to_string(),
+                        to: to.to_string(),
+                        timeout_ms,
+                    })
+                }
+            }
+        }
     }
 
     fn record(&self, from: &str, to: &str, method: &str, outcome: &str) {
@@ -270,6 +368,18 @@ impl SimNetwork {
         });
     }
 
+    fn link_profile_locked(inner: &SimNetworkInner, from: &str, to: &str) -> LinkFaultProfile {
+        if from == to {
+            LinkFaultProfile::default()
+        } else {
+            inner
+                .links
+                .get(&(from.to_string(), to.to_string()))
+                .cloned()
+                .unwrap_or_else(|| inner.default_profile.clone())
+        }
+    }
+
     fn sample_delay(&self, profile: &LinkFaultProfile) -> Duration {
         if profile.max_delay_ms <= profile.min_delay_ms {
             return Duration::from_millis(profile.min_delay_ms);
@@ -284,21 +394,15 @@ impl SimNetwork {
 impl Network for SimNetwork {
     async fn call(&self, from: &str, to: &str, request: RpcFrame) -> Result<RpcFrame, NetError> {
         let method = request.method.clone();
-        let (handler, profile, from_down, to_down) = {
+        let (handler, profile, from_down, to_down, from_paused, to_paused) = {
             let inner = self.inner.lock().expect("SimNetwork lock poisoned");
             let from_down = inner.down_nodes.contains(from);
             let to_down = inner.down_nodes.contains(to);
-            let profile = if from == to {
-                LinkFaultProfile::default()
-            } else {
-                inner
-                    .links
-                    .get(&(from.to_string(), to.to_string()))
-                    .cloned()
-                    .unwrap_or_else(|| inner.default_profile.clone())
-            };
+            let from_paused = inner.paused_nodes.contains(from);
+            let to_paused = inner.paused_nodes.contains(to);
+            let profile = Self::link_profile_locked(&inner, from, to);
             let handler = inner.handlers.get(to).cloned();
-            (handler, profile, from_down, to_down)
+            (handler, profile, from_down, to_down, from_paused, to_paused)
         };
 
         if from_down {
@@ -309,12 +413,26 @@ impl Network for SimNetwork {
             self.record(from, to, &method, "to_down");
             return Err(NetError::NodeDown(to.to_string()));
         }
+        if from_paused || to_paused {
+            self.record(from, to, &method, "node_paused_timeout");
+            return Err(NetError::Timeout {
+                from: from.to_string(),
+                to: to.to_string(),
+                timeout_ms: 0,
+            });
+        }
         if profile.partitioned {
             self.record(from, to, &method, "partitioned");
             return Err(NetError::Partitioned {
                 from: from.to_string(),
                 to: to.to_string(),
             });
+        }
+        if self.rng.gen_bool(profile.corrupt_prob) {
+            self.record(from, to, &method, "frame_corrupted");
+            return Err(NetError::Io(format!(
+                "corrupted frame between {from} and {to}"
+            )));
         }
         if self.rng.gen_bool(profile.drop_prob) {
             self.record(from, to, &method, "request_dropped");
@@ -327,30 +445,69 @@ impl Network for SimNetwork {
         let req_delay = self.sample_delay(&profile);
         if !req_delay.is_zero() {
             self.clock.sleep(req_delay).await;
+            // Re-verify destination reachability AFTER simulated transit delay so a
+            // node that crashed, paused, or got partitioned mid-flight cannot execute!
+            let (mid_to_down, mid_to_paused, mid_partitioned) = {
+                let inner = self.inner.lock().expect("SimNetwork lock poisoned");
+                let p = Self::link_profile_locked(&inner, from, to);
+                (
+                    inner.down_nodes.contains(to),
+                    inner.paused_nodes.contains(to),
+                    p.partitioned,
+                )
+            };
+            if mid_to_down {
+                self.record(from, to, &method, "to_down_in_flight");
+                return Err(NetError::NodeDown(to.to_string()));
+            }
+            if mid_to_paused {
+                self.record(from, to, &method, "to_paused_in_flight");
+                return Err(NetError::Timeout {
+                    from: from.to_string(),
+                    to: to.to_string(),
+                    timeout_ms: u64::try_from(req_delay.as_millis()).unwrap_or(u64::MAX),
+                });
+            }
+            if mid_partitioned {
+                self.record(from, to, &method, "partitioned_in_flight");
+                return Err(NetError::Partitioned {
+                    from: from.to_string(),
+                    to: to.to_string(),
+                });
+            }
         }
 
         let handler = handler.ok_or_else(|| NetError::UnregisteredNode(to.to_string()))?;
-        let response = handler.handle(from, request).await;
-
-        // Check return path faults after remote execution.
-        let (return_profile, to_crashed_mid_flight) = {
-            let inner = self.inner.lock().expect("SimNetwork lock poisoned");
-            let rp = if from == to {
-                LinkFaultProfile::default()
-            } else {
-                inner
-                    .links
-                    .get(&(to.to_string(), from.to_string()))
-                    .cloned()
-                    .unwrap_or_else(|| inner.default_profile.clone())
-            };
-            (rp, inner.down_nodes.contains(to))
+        let duplicate = self.rng.gen_bool(profile.duplicate_prob);
+        let response = if duplicate {
+            let dup_req = request.clone();
+            let first = handler.handle(from, request).await;
+            let _second = handler.handle(from, dup_req).await;
+            self.record(from, to, &method, "duplicate_delivered");
+            first
+        } else {
+            handler.handle(from, request).await
         };
 
-        if to_crashed_mid_flight
+        // Check return path faults after remote execution.
+        let (return_profile, to_crashed_mid_flight, from_crashed_mid_flight) = {
+            let inner = self.inner.lock().expect("SimNetwork lock poisoned");
+            let rp = Self::link_profile_locked(&inner, to, from);
+            (
+                rp,
+                inner.down_nodes.contains(to),
+                inner.down_nodes.contains(from),
+            )
+        };
+
+        let reply_dropped = to_crashed_mid_flight
+            || from_crashed_mid_flight
             || return_profile.partitioned
             || self.rng.gen_bool(profile.post_apply_reply_drop_prob)
-        {
+            || self.rng.gen_bool(return_profile.post_apply_reply_drop_prob)
+            || self.rng.gen_bool(return_profile.drop_prob);
+
+        if reply_dropped {
             // Only classify as ReplyDroppedAfterApply when the remote handler
             // actually succeeded (`Ok`). If the handler failed (`Err`), nothing
             // was applied remotely so reporting ReplyDroppedAfterApply would
@@ -365,6 +522,9 @@ impl Network for SimNetwork {
             self.record(from, to, &method, "handler_err_reply_lost");
             if to_crashed_mid_flight {
                 return Err(NetError::NodeDown(to.to_string()));
+            }
+            if from_crashed_mid_flight {
+                return Err(NetError::NodeDown(from.to_string()));
             }
             if return_profile.partitioned {
                 return Err(NetError::Partitioned {
@@ -381,6 +541,28 @@ impl Network for SimNetwork {
         let resp_delay = self.sample_delay(&return_profile);
         if !resp_delay.is_zero() {
             self.clock.sleep(resp_delay).await;
+            let (post_from_down, post_partitioned) = {
+                let inner = self.inner.lock().expect("SimNetwork lock poisoned");
+                let rp = Self::link_profile_locked(&inner, to, from);
+                (inner.down_nodes.contains(from), rp.partitioned)
+            };
+            if post_from_down || post_partitioned {
+                if response.is_ok() {
+                    self.record(from, to, &method, "reply_lost_in_flight");
+                    return Err(NetError::ReplyDroppedAfterApply {
+                        from: from.to_string(),
+                        to: to.to_string(),
+                    });
+                }
+                return Err(if post_from_down {
+                    NetError::NodeDown(from.to_string())
+                } else {
+                    NetError::Partitioned {
+                        from: to.to_string(),
+                        to: from.to_string(),
+                    }
+                });
+            }
         }
 
         match &response {
@@ -394,6 +576,7 @@ impl Network for SimNetwork {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FailingHandler;
 
@@ -401,6 +584,18 @@ mod tests {
     impl RpcHandler for FailingHandler {
         async fn handle(&self, _from: &str, _req: RpcFrame) -> Result<RpcFrame, NetError> {
             Err(NetError::Io("disk offline".to_string()))
+        }
+    }
+
+    struct CountingHandler {
+        hits: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl RpcHandler for CountingHandler {
+        async fn handle(&self, _from: &str, _req: RpcFrame) -> Result<RpcFrame, NetError> {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            Ok(RpcFrame::new("ack", Vec::new()))
         }
     }
 
@@ -418,5 +613,133 @@ mod tests {
             !matches!(res, Err(NetError::ReplyDroppedAfterApply { .. })),
             "unapplied handler error falsely reported as ReplyDroppedAfterApply: {res:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn node_crashing_in_flight_does_not_execute_delayed_rpc() {
+        let clock = SimClock::new();
+        let net = SimNetwork::new(clock.clone(), SimRng::from_seed(11));
+        let hits = Arc::new(AtomicUsize::new(0));
+        net.register(
+            "n2",
+            Arc::new(CountingHandler {
+                hits: Arc::clone(&hits),
+            }),
+        );
+        net.set_link_profile(
+            "n1",
+            "n2",
+            LinkFaultProfile {
+                min_delay_ms: 50,
+                max_delay_ms: 50,
+                ..Default::default()
+            },
+        );
+
+        let net_call = net.clone();
+        let net_crash = net.clone();
+        let clock_crash = clock.clone();
+        let res = clock
+            .drive_to_completion(async move {
+                let call_fut = tokio::spawn(async move {
+                    net_call
+                        .call("n1", "n2", RpcFrame::new("write", Vec::new()))
+                        .await
+                });
+                clock_crash.sleep(Duration::from_millis(10)).await;
+                net_crash.set_node_down("n2", true);
+                call_fut.await.unwrap()
+            })
+            .await;
+
+        assert!(matches!(res, Err(NetError::NodeDown(_))));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn reverse_link_drop_prob_and_zombie_timeout_work() {
+        let clock = SimClock::new();
+        let net = SimNetwork::new(clock.clone(), SimRng::from_seed(19));
+        let hits = Arc::new(AtomicUsize::new(0));
+        net.register(
+            "n2",
+            Arc::new(CountingHandler {
+                hits: Arc::clone(&hits),
+            }),
+        );
+        // Reverse link drops 100% of replies -> must surface ReplyDroppedAfterApply!
+        net.set_link_profile(
+            "n2",
+            "n1",
+            LinkFaultProfile {
+                drop_prob: 1.0,
+                ..Default::default()
+            },
+        );
+        let res = net
+            .call("n1", "n2", RpcFrame::new("commit", Vec::new()))
+            .await;
+        assert!(matches!(res, Err(NetError::ReplyDroppedAfterApply { .. })));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Slow link (100ms) with 20ms client timeout + zombie delivery:
+        // caller receives Timeout at 20ms, yet remote handler STILL applies at 100ms!
+        net.heal_all();
+        net.set_link_profile(
+            "n1",
+            "n2",
+            LinkFaultProfile {
+                min_delay_ms: 100,
+                max_delay_ms: 100,
+                ..Default::default()
+            },
+        );
+        let net2 = net.clone();
+        let clock2 = clock.clone();
+        let hits2 = Arc::clone(&hits);
+        let (timeout_res, late_hits) = clock
+            .drive_to_completion(async move {
+                let r = net2
+                    .call_with_timeout(
+                        "n1",
+                        "n2",
+                        RpcFrame::new("zombie-write", Vec::new()),
+                        Duration::from_millis(20),
+                        true,
+                    )
+                    .await;
+                let before = hits2.load(Ordering::SeqCst);
+                clock2.sleep(Duration::from_millis(120)).await;
+                let after = hits2.load(Ordering::SeqCst);
+                (r, (before, after))
+            })
+            .await;
+
+        assert!(matches!(timeout_res, Err(NetError::Timeout { .. })));
+        assert_eq!(late_hits, (1, 2));
+    }
+
+    #[tokio::test]
+    async fn duplicate_prob_delivers_rpc_twice_and_partition_preserves_default_profile() {
+        let clock = SimClock::new().with_auto_advance(true);
+        let net = SimNetwork::new(clock, SimRng::from_seed(29));
+        let hits = Arc::new(AtomicUsize::new(0));
+        net.register(
+            "n2",
+            Arc::new(CountingHandler {
+                hits: Arc::clone(&hits),
+            }),
+        );
+        net.set_default_profile(LinkFaultProfile {
+            duplicate_prob: 1.0,
+            min_delay_ms: 5,
+            max_delay_ms: 5,
+            ..Default::default()
+        });
+        let _ = net
+            .call("n1", "n2", RpcFrame::new("dup", Vec::new()))
+            .await
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }
