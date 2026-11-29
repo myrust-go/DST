@@ -416,10 +416,16 @@ impl NodeRpcServer {
             }
         }
 
-        // Step 2: Publish staged data shard into versioned directory (when writing new data).
+        // Step 2: Ensure bucket & object directories are durable BEFORE the atomic
+        // `xl.meta` commit rename so no post-commit `fsync_dir(bucket)` failure can ever
+        // leave a ghost-committed `xl.meta` after reporting `Err` to the coordinator!
         disk.create_dir_all(&obj_dir)
             .await
             .map_err(|e| NetError::Io(e.to_string()))?;
+        if let Err(e) = disk.fsync_dir(&req.meta.bucket).await {
+            disk.crash_and_reboot();
+            return Err(NetError::Io(e.to_string()));
+        }
         if !req.meta.is_delete_marker && !req.shard_bytes.is_empty() {
             disk.create_dir_all(&ver_dir)
                 .await
@@ -435,6 +441,10 @@ impl NodeRpcServer {
                 disk.crash_and_reboot();
                 return Err(NetError::Io(e.to_string()));
             }
+            if let Err(e) = disk.fsync_dir(&obj_dir).await {
+                disk.crash_and_reboot();
+                return Err(NetError::Io(e.to_string()));
+            }
         }
 
         // Crash window: RenameAfterDataRename (pre-commit).
@@ -447,12 +457,16 @@ impl NodeRpcServer {
             return Err(NetError::Io("crash at RenameAfterDataRename".to_string()));
         }
 
-        // Step 3: Write rollback backup `xl.meta.bkp` if an old version exists.
+        // Step 3: Write and durably link rollback backup `xl.meta.bkp` BEFORE replacing `xl.meta`.
         if let Ok(old_meta) = disk.read_file(&dst_meta).await {
             disk.write_file(&bkp_meta, old_meta)
                 .await
                 .map_err(|e| NetError::Io(e.to_string()))?;
             if let Err(e) = disk.fsync_file(&bkp_meta).await {
+                disk.crash_and_reboot();
+                return Err(NetError::Io(e.to_string()));
+            }
+            if let Err(e) = disk.fsync_dir(&obj_dir).await {
                 disk.crash_and_reboot();
                 return Err(NetError::Io(e.to_string()));
             }
@@ -509,7 +523,8 @@ impl NodeRpcServer {
             ));
         }
 
-        // Step 5: Seal commit durability with `fsync_file` + `fsync_dir`.
+        // Step 5: Seal commit durability with `fsync_file` + `fsync_dir` (the single final
+        // atomic commit point — `bucket` dir and `xl.meta.bkp` were already synced in Steps 2-3).
         // On fsync EIO (`fsyncgate`), drop volatile state back to durable disk image
         // before returning error so un-flushed renames never linger as readable cache!
         if let Err(e) = disk.fsync_file(&dst_meta).await {
@@ -517,10 +532,6 @@ impl NodeRpcServer {
             return Err(NetError::Io(e.to_string()));
         }
         if let Err(e) = disk.fsync_dir(&obj_dir).await {
-            disk.crash_and_reboot();
-            return Err(NetError::Io(e.to_string()));
-        }
-        if let Err(e) = disk.fsync_dir(&req.meta.bucket).await {
             disk.crash_and_reboot();
             return Err(NetError::Io(e.to_string()));
         }
@@ -2046,9 +2057,11 @@ impl SimCluster {
         }
 
         // Phase 2: Publish `xl.meta` concurrently across all staged drives.
+        let mut attempted_commit_slots = Vec::with_capacity(staged_indices.len());
         let mut commit_join = tokio::task::JoinSet::new();
         for ord in staged_indices {
             let (node_id, drive_idx, req_bytes) = req_payloads[ord].clone();
+            attempted_commit_slots.push((node_id.clone(), drive_idx));
             let net = self.network.clone();
             let caller = via_node.to_string();
             commit_join.spawn(async move {
@@ -2134,12 +2147,14 @@ impl SimCluster {
             });
         }
 
-        // Write definitely failed below quorum -> roll back partial commits matching EXACT (gen, version_id).
+        // Write definitely failed below quorum -> roll back partial commits matching EXACT
+        // (gen, version_id) across ALL drives that were sent Phase-2 commit (including drives
+        // that crashed after committing, e.g. MultipartAfterCommitBeforeCleanup).
         self.probes.reachable(
             "ecstore.write_quorum_rollback",
             json!({"key": resource, "acked": acked, "required": self.topology.write_quorum}),
         );
-        for (node_id, drive_idx) in committed_slots {
+        for (node_id, drive_idx) in attempted_commit_slots {
             let rb = RollbackMetaReq {
                 drive_idx,
                 bucket: bucket.to_string(),
@@ -2670,7 +2685,11 @@ impl SimCluster {
                 selected = Some((canonical.clone(), healthy_by_slot, skipped_orphan));
                 break;
             }
-            if healthy_by_slot.len() + unknown < min_needed {
+            // Only skip a version as a provably uncommitted orphan when its METADATA
+            // cannot have reached write quorum (`votes + skipped_higher_votes + unknown < W`).
+            // If metadata MAY/DID reach write quorum (`>= W`), NEVER fall back to an older
+            // generation or resurrect an older delete marker even when data shards are below `k`!
+            if votes + skipped_higher_votes + unknown < self.topology.write_quorum {
                 skipped_orphan = true;
                 skipped_higher_votes += votes;
                 continue;

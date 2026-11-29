@@ -1848,6 +1848,26 @@ async fn apply_fault(
                 && let Ok(meta) = serde_json::from_slice::<XlMeta>(&raw)
                 && !meta.is_delete_marker
             {
+                // Count how many cluster drives currently hold a valid, uncorrupted shard of
+                // this exact `(generation, version_id)` so bitrot injection never pushes an
+                // already-degraded stripe past its mathematical RS parity budget (`< k`).
+                let mut healthy_same_ver = 0usize;
+                let part_path = format!("{bucket}/{key}/{}/part.1", meta.version_id);
+                for (nid, didx, _) in cluster.drive_slots() {
+                    let d = &cluster.nodes[&nid].disks[didx];
+                    if let Ok(m_raw) = d.read_file(&meta_path).await
+                        && let Ok(m) = serde_json::from_slice::<XlMeta>(&m_raw)
+                        && m.generation == meta.generation
+                        && m.version_id == meta.version_id
+                        && let Ok(p_raw) = d.read_file(&part_path).await
+                        && crate::erasure::sha256_hex(&p_raw) == m.shard_sha256
+                    {
+                        healthy_same_ver += 1;
+                    }
+                }
+                if healthy_same_ver <= cluster.topology.data_shards {
+                    return;
+                }
                 let injected = match action {
                     FaultAction::DriveBitrot { .. } => cluster.inject_object_bitrot(
                         node,
