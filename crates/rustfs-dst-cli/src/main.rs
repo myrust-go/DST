@@ -176,6 +176,12 @@ fn main() -> ExitCode {
             topology,
             seed,
         } => {
+            ProbeRegistry::new().emit_setup_complete(serde_json::json!({
+                "mode": "repro",
+                "scenario": scenario.slug(),
+                "topology": topology.to_string(),
+                "seed": seed,
+            }));
             let report = run_case(scenario, topology, seed, run_scenario);
             println!(
                 "{}",
@@ -188,6 +194,11 @@ fn main() -> ExitCode {
             }
         }
         Command::VerifyDeterminism { topology, seed } => {
+            ProbeRegistry::new().emit_setup_complete(serde_json::json!({
+                "mode": "verify-determinism",
+                "topology": topology.to_string(),
+                "seed": seed,
+            }));
             let mut ok = true;
             for scenario in ScenarioKind::ALL {
                 let r1 = run_case(scenario, topology, seed, run_scenario);
@@ -250,6 +261,14 @@ fn main() -> ExitCode {
                 eprintln!("error: campaign run count exceeds platform capacity");
                 return ExitCode::FAILURE;
             };
+
+            ProbeRegistry::new().emit_setup_complete(serde_json::json!({
+                "mode": "run",
+                "topology": topology.to_string(),
+                "scenarios": scenarios.iter().map(|s| s.slug()).collect::<Vec<_>>(),
+                "start_seed": range.start(),
+                "seeds": seeds,
+            }));
 
             let reports: Vec<_> = (0..total_runs)
                 .into_par_iter()

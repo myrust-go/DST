@@ -20,7 +20,7 @@
 //! directly.
 
 use async_trait::async_trait;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
@@ -121,15 +121,17 @@ struct SimClockInner {
     /// Global simulated monotonic time in nanoseconds.
     now_ns: u64,
     /// Optional per-node wall-clock skew in milliseconds (can be negative).
-    node_skew_ms: HashMap<String, i64>,
+    node_skew_ms: BTreeMap<String, i64>,
     /// Optional per-node monotonic drift multiplier in parts-per-million
     /// relative to 1_000_000 (e.g., +50_000 = 5% fast, -50_000 = 5% slow).
-    node_drift_ppm: HashMap<String, i64>,
+    node_drift_ppm: BTreeMap<String, i64>,
     /// Incrementally accumulated per-node monotonic nanoseconds so changing or
     /// clearing `node_drift_ppm` never causes a monotonic clock to jump backward.
-    node_accumulated_ns: HashMap<String, u64>,
-    /// Wake-up waiters indexed by deadline instant.
+    node_accumulated_ns: BTreeMap<String, u64>,
+    /// Wake-up waiters for global clock indexed by deadline instant.
     waiters: BTreeMap<u64, Vec<Arc<Notify>>>,
+    /// Wake-up waiters for node-scoped clocks indexed by `(node_id -> node_deadline_ns)`.
+    node_waiters: BTreeMap<String, BTreeMap<u64, Vec<Arc<Notify>>>>,
 }
 
 /// Deterministic virtual clock with per-node clock skew, step jumps, and
@@ -160,10 +162,11 @@ impl SimClock {
             inner: Arc::new(Mutex::new(SimClockInner {
                 base_unix_ms,
                 now_ns: 0,
-                node_skew_ms: HashMap::new(),
-                node_drift_ppm: HashMap::new(),
-                node_accumulated_ns: HashMap::new(),
+                node_skew_ms: BTreeMap::new(),
+                node_drift_ppm: BTreeMap::new(),
+                node_accumulated_ns: BTreeMap::new(),
                 waiters: BTreeMap::new(),
+                node_waiters: BTreeMap::new(),
             })),
             node_id: None,
             auto_advance: false,
@@ -224,11 +227,13 @@ impl SimClock {
             let mut inner = self.inner.lock().expect("SimClock lock poisoned");
             inner.now_ns = inner.now_ns.saturating_add(delta_ns);
             let drifts = inner.node_drift_ppm.clone();
+            let mut updated_nodes = Vec::with_capacity(inner.node_accumulated_ns.len());
             for (id, acc_ns) in &mut inner.node_accumulated_ns {
                 let ppm = drifts.get(id).copied().unwrap_or(0);
                 let scaled = (delta_ns as i128) * (1_000_000 + i128::from(ppm)) / 1_000_000;
                 let step = u64::try_from(scaled.max(0)).unwrap_or(u64::MAX);
                 *acc_ns = acc_ns.saturating_add(step);
+                updated_nodes.push((id.clone(), *acc_ns));
             }
             let now = inner.now_ns;
             let ready_keys: Vec<u64> = inner.waiters.range(..=now).map(|(&k, _)| k).collect();
@@ -236,6 +241,16 @@ impl SimClock {
             for key in ready_keys {
                 if let Some(list) = inner.waiters.remove(&key) {
                     wakes.extend(list);
+                }
+            }
+            for (id, node_now) in updated_nodes {
+                if let Some(node_map) = inner.node_waiters.get_mut(&id) {
+                    let ready: Vec<u64> = node_map.range(..=node_now).map(|(&k, _)| k).collect();
+                    for key in ready {
+                        if let Some(list) = node_map.remove(&key) {
+                            wakes.extend(list);
+                        }
+                    }
                 }
             }
             wakes
@@ -307,15 +322,27 @@ impl Clock for SimClock {
         if duration.is_zero() {
             return;
         }
+        let delta_ns = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
         if self.auto_advance {
-            self.advance(duration);
+            let global_delta = if let Some(node_id) = &self.node_id {
+                let ppm = {
+                    let mut inner = self.inner.lock().expect("SimClock lock poisoned");
+                    let cur = inner.now_ns;
+                    inner
+                        .node_accumulated_ns
+                        .entry(node_id.clone())
+                        .or_insert(cur);
+                    inner.node_drift_ppm.get(node_id).copied().unwrap_or(0)
+                };
+                let rate = (1_000_000 + i128::from(ppm)).max(1);
+                let scaled = ((delta_ns as i128) * 1_000_000 + rate - 1) / rate;
+                Duration::from_nanos(u64::try_from(scaled.max(1)).unwrap_or(u64::MAX))
+            } else {
+                duration
+            };
+            self.advance(global_delta);
             return;
         }
-        let delta_ns = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
-        let deadline = {
-            let inner = self.inner.lock().expect("SimClock lock poisoned");
-            inner.now_ns.saturating_add(delta_ns)
-        };
         // Register interest before checking the deadline. `Notify::notified`
         // drops a `notify_waiters` that arrives before the future is polled,
         // which previously hung the sleeper if `advance` won that race.
@@ -325,14 +352,34 @@ impl Clock for SimClock {
         notified.as_mut().enable();
         {
             let mut inner = self.inner.lock().expect("SimClock lock poisoned");
-            if inner.now_ns >= deadline {
-                return;
+            if let Some(node_id) = &self.node_id {
+                let global_now = inner.now_ns;
+                let node_now = *inner
+                    .node_accumulated_ns
+                    .entry(node_id.clone())
+                    .or_insert(global_now);
+                let deadline = node_now.saturating_add(delta_ns);
+                if node_now >= deadline {
+                    return;
+                }
+                inner
+                    .node_waiters
+                    .entry(node_id.clone())
+                    .or_default()
+                    .entry(deadline)
+                    .or_default()
+                    .push(Arc::clone(&notify));
+            } else {
+                let deadline = inner.now_ns.saturating_add(delta_ns);
+                if inner.now_ns >= deadline {
+                    return;
+                }
+                inner
+                    .waiters
+                    .entry(deadline)
+                    .or_default()
+                    .push(Arc::clone(&notify));
             }
-            inner
-                .waiters
-                .entry(deadline)
-                .or_default()
-                .push(Arc::clone(&notify));
         }
         notified.await;
     }
@@ -389,5 +436,43 @@ mod tests {
 
         clock.advance(Duration::from_secs(5));
         assert_eq!(n1.now_instant().as_millis(), 16_000);
+    }
+
+    #[tokio::test]
+    async fn node_clock_sleep_scales_with_monotonic_drift() {
+        let clock = SimClock::new();
+        let fast = clock.for_node("fast");
+        let slow = clock.for_node("slow");
+        clock.set_node_drift_ppm("fast", 100_000); // +10% fast: 11s local in 10s global
+        clock.set_node_drift_ppm("slow", -200_000); // -20% slow: 8s local in 10s global
+
+        let fast_clone = fast.clone();
+        let h_fast = tokio::spawn(async move {
+            fast_clone.sleep(Duration::from_secs(11)).await;
+            fast_clone.now_instant().as_millis()
+        });
+        let slow_clone = slow.clone();
+        let h_slow = tokio::spawn(async move {
+            slow_clone.sleep(Duration::from_secs(8)).await;
+            slow_clone.now_instant().as_millis()
+        });
+        tokio::task::yield_now().await;
+
+        clock.advance(Duration::from_secs(9));
+        tokio::task::yield_now().await;
+        assert!(!h_fast.is_finished());
+        assert!(!h_slow.is_finished());
+
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(h_fast.await.unwrap(), 11_000);
+        assert_eq!(h_slow.await.unwrap(), 8_000);
+
+        // Auto-advance node sleep also scales global time by drift rate.
+        let auto = SimClock::new().with_auto_advance(true);
+        let auto_fast = auto.for_node("n1");
+        auto.set_node_drift_ppm("n1", 100_000);
+        auto_fast.sleep(Duration::from_secs(11)).await;
+        assert_eq!(auto.global_instant().as_millis(), 10_000);
+        assert_eq!(auto_fast.now_instant().as_millis(), 11_000);
     }
 }
