@@ -153,8 +153,50 @@ impl SwizzleClogScheduler {
 
     fn next_action(&self) -> FaultAction {
         let n = self.nodes.len();
-        if n < 2 {
+        if n == 0 {
             return FaultAction::HealAll;
+        }
+        if n == 1 {
+            // Single-node (SNSD 1x1 / SNMD 1x4) fault schedule: node crash/restart/pause,
+            // drive offline/online/slow/bitrot/tail-truncate/fsync-EIO, and clock faults.
+            let node = self.nodes[0].clone();
+            let drive_idx = self.rng.gen_range_usize(self.drives_per_node.max(1));
+            return match self.rng.gen_range_usize(11) {
+                0 => FaultAction::CrashNode { node },
+                1 => FaultAction::RestartNode { node },
+                2 => FaultAction::PauseNode { node },
+                3 => FaultAction::ResumeNode { node },
+                4 => FaultAction::DriveOffline { node, drive_idx },
+                5 => FaultAction::DriveOnline { node, drive_idx },
+                6 => FaultAction::DriveSlow {
+                    node,
+                    drive_idx,
+                    delay_ms: 50 + (self.rng.gen_range_usize(250) as u64),
+                },
+                7 => FaultAction::DriveBitrot { node, drive_idx },
+                8 => FaultAction::DriveTailTruncate {
+                    node,
+                    drive_idx,
+                    trim_bytes: 1 + self.rng.gen_range_usize(8),
+                },
+                9 => FaultAction::DriveFsyncError {
+                    node,
+                    drive_idx,
+                    prob_pct: 25 + (self.rng.gen_range_usize(45) as u8),
+                },
+                _ => {
+                    if self.rng.gen_bool(0.5) {
+                        let skew = (self.rng.gen_range_usize(120_000) as i64) - 60_000;
+                        FaultAction::ClockSkew {
+                            node,
+                            skew_ms: skew,
+                        }
+                    } else {
+                        let drift_ppm = (self.rng.gen_range_usize(40_000) as i64) - 20_000;
+                        FaultAction::ClockDrift { node, drift_ppm }
+                    }
+                }
+            };
         }
         match self.rng.gen_range_usize(15) {
             0 => {

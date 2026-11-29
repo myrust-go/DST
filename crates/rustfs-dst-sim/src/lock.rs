@@ -120,11 +120,16 @@ enum ResourceLease {
 pub struct NodeLockService {
     clock: SimClock,
     max_lease_ms: u64,
+    /// Gray-Cheriton recovery grace duration after a crash/reboot. For distributed
+    /// multi-node clusters this equals `max_lease_ms` (preventing split-brain with
+    /// surviving peers); for single-node standalone (`LocalLocker`) deployments,
+    /// all lock holders die with the sole process so recovery grace is `0`.
+    recovery_grace_ms: u64,
     leases: Arc<Mutex<BTreeMap<String, ResourceLease>>>,
     /// Durable fencing epoch counter (persisted across reboots via boot-epoch bump).
     next_fence: Arc<Mutex<u64>>,
     /// Monotonic lease-recovery grace deadline set after node crash/reboot to
-    /// `now_mono + max_lease_ms` (`Gray & Cheriton` crash-safe lease rule).
+    /// `now_mono + recovery_grace_ms` (`Gray & Cheriton` crash-safe lease rule).
     recovery_grace_until: Arc<Mutex<SimInstant>>,
 }
 
@@ -133,10 +138,25 @@ impl NodeLockService {
         Self::with_max_lease_ms(clock, DEFAULT_MAX_LEASE_MS)
     }
 
+    /// Single-node standalone (`LocalLocker`) mode: all lock holders live in the
+    /// sole node process and die on reboot, so `clear_on_crash` bumps the durable
+    /// fencing epoch without blocking local recovery behind a remote-peer grace barrier.
+    pub fn new_local(clock: SimClock) -> Self {
+        Self {
+            clock,
+            max_lease_ms: DEFAULT_MAX_LEASE_MS,
+            recovery_grace_ms: 0,
+            leases: Arc::new(Mutex::new(BTreeMap::new())),
+            next_fence: Arc::new(Mutex::new(1)),
+            recovery_grace_until: Arc::new(Mutex::new(SimInstant::ZERO)),
+        }
+    }
+
     pub fn with_max_lease_ms(clock: SimClock, max_lease_ms: u64) -> Self {
         Self {
             clock,
             max_lease_ms,
+            recovery_grace_ms: max_lease_ms,
             leases: Arc::new(Mutex::new(BTreeMap::new())),
             next_fence: Arc::new(Mutex::new(1)),
             recovery_grace_until: Arc::new(Mutex::new(SimInstant::ZERO)),
@@ -323,14 +343,17 @@ impl NodeLockService {
             .expect("NodeLockService lock poisoned")
             .clear();
 
-        let now_mono = self.clock.now_instant();
-        let grace_deadline = now_mono.saturating_add(Duration::from_millis(self.max_lease_ms));
-        let mut grace = self
-            .recovery_grace_until
-            .lock()
-            .expect("grace lock poisoned");
-        if grace_deadline > *grace {
-            *grace = grace_deadline;
+        if self.recovery_grace_ms > 0 {
+            let now_mono = self.clock.now_instant();
+            let grace_deadline =
+                now_mono.saturating_add(Duration::from_millis(self.recovery_grace_ms));
+            let mut grace = self
+                .recovery_grace_until
+                .lock()
+                .expect("grace lock poisoned");
+            if grace_deadline > *grace {
+                *grace = grace_deadline;
+            }
         }
         let mut fence = self.next_fence.lock().expect("fence counter poisoned");
         *fence = fence.saturating_add(1_000);

@@ -12,13 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Official RustFS distributed erasure-coding topologies and quorum formulas.
+//! Official RustFS deployment topologies and quorum formulas.
 //!
 //! Matches `rustfs/rustfs` `crates/ecstore` `default_parity_count` and
 //! `default_write_quorum`:
-//! - `4x4`: 4 nodes × 4 drives = 16 drives, parity = 4, data = 12, R = 12, W = 12
-//! - `3x2`: 3 nodes × 2 drives = 6 drives, parity = 3, data = 3, R = 3, W = 4
-//! - `4x2`: 4 nodes × 2 drives = 8 drives, parity = 4, data = 4, R = 4, W = 5
+//! - `1x1` (SNSD): 1 node × 1 drive = 1 drive, parity = 0, data = 1, R = 1, W = 1
+//! - `1x4` (SNMD): 1 node × 4 drives = 4 drives, parity = 2, data = 2, R = 2, W = 3
+//! - `4x4` (MNMD): 4 nodes × 4 drives = 16 drives, parity = 4, data = 12, R = 12, W = 12
+//! - `3x2` (MNMD): 3 nodes × 2 drives = 6 drives, parity = 3, data = 3, R = 3, W = 4
+//! - `4x2` (MNMD): 4 nodes × 2 drives = 8 drives, parity = 4, data = 4, R = 4, W = 5
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -27,6 +29,10 @@ use std::str::FromStr;
 /// Standard RustFS cluster topology presets for DST.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TopologyKind {
+    /// Single-Node Single-Disk (SNSD): 1 node × 1 drive (EC:0, data=1, R=1, W=1).
+    OneByOne,
+    /// Single-Node Multi-Disk (SNMD): 1 node × 4 drives (EC:2, data=2, R=2, W=3).
+    OneByFour,
     /// 4 nodes × 4 drives = 16 drives (EC:4, data=12, read quorum=12, write quorum=12).
     FourByFour,
     /// 3 nodes × 2 drives = 6 drives (EC:3, data=3, read quorum=3, write quorum=4).
@@ -38,6 +44,8 @@ pub enum TopologyKind {
 impl TopologyKind {
     pub fn spec(self) -> TopologySpec {
         match self {
+            Self::OneByOne => TopologySpec::new("1x1", 1, 1),
+            Self::OneByFour => TopologySpec::new("1x4", 1, 4),
             Self::FourByFour => TopologySpec::new("4x4", 4, 4),
             Self::ThreeByTwo => TopologySpec::new("3x2", 3, 2),
             Self::FourByTwo => TopologySpec::new("4x2", 4, 2),
@@ -56,11 +64,13 @@ impl FromStr for TopologyKind {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "1x1" | "snsd" => Ok(Self::OneByOne),
+            "1x4" | "snmd" => Ok(Self::OneByFour),
             "4x4" => Ok(Self::FourByFour),
             "3x2" => Ok(Self::ThreeByTwo),
             "4x2" => Ok(Self::FourByTwo),
             other => Err(format!(
-                "unknown topology '{other}' (expected one of: 4x4, 3x2, 4x2)"
+                "unknown topology '{other}' (expected one of: 1x1, 1x4, 4x4, 3x2, 4x2)"
             )),
         }
     }
@@ -132,6 +142,22 @@ mod tests {
 
     #[test]
     fn topology_quorums_match_rustfs_1_0_7() {
+        let t1x1 = TopologyKind::OneByOne.spec();
+        assert_eq!(t1x1.total_drives, 1);
+        assert_eq!(t1x1.parity_shards, 0);
+        assert_eq!(t1x1.data_shards, 1);
+        assert_eq!(t1x1.read_quorum, 1);
+        assert_eq!(t1x1.write_quorum, 1);
+        assert_eq!(t1x1.lock_quorum(), 1);
+
+        let t1x4 = TopologyKind::OneByFour.spec();
+        assert_eq!(t1x4.total_drives, 4);
+        assert_eq!(t1x4.parity_shards, 2);
+        assert_eq!(t1x4.data_shards, 2);
+        assert_eq!(t1x4.read_quorum, 2);
+        assert_eq!(t1x4.write_quorum, 3);
+        assert_eq!(t1x4.lock_quorum(), 1);
+
         let t4x4 = TopologyKind::FourByFour.spec();
         assert_eq!(t4x4.total_drives, 16);
         assert_eq!(t4x4.parity_shards, 4);

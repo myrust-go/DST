@@ -49,7 +49,7 @@ use crate::security_obs::{
     run_audit_logging_scenario, run_bucket_notification_scenario, run_oidc_sts_scenario,
 };
 use crate::topology::{TopologyKind, TopologySpec};
-use crate::turmoil_cluster::run_turmoil_tcp_quorum_sim;
+use crate::turmoil_cluster::run_turmoil_tcp_quorum_sim_for_topology;
 use rustfs_dst_faults::crash::CrashPoint;
 use rustfs_dst_faults::probe::{ProbeRegistry, ProbeStats};
 use rustfs_dst_faults::scheduler::{FaultAction, SwizzleClogScheduler};
@@ -468,7 +468,7 @@ pub fn run_scenario(scenario: ScenarioKind, topology: TopologyKind, seed: u64) -
 }
 
 fn run_turmoil_scenario(topology: TopologySpec, seed: u64) -> ScenarioReport {
-    match run_turmoil_tcp_quorum_sim(topology.nodes, seed) {
+    match run_turmoil_tcp_quorum_sim_for_topology(topology, seed) {
         Ok(rep) => {
             let mut violations = Vec::new();
             for probe in rep.probes.values().filter(|p| p.is_violated()) {
@@ -949,82 +949,203 @@ async fn scenario_erasure_quorum(
         ops += 1;
     }
 
-    // 2. Crash 1 node (within parity tolerance for 4x4, 3x2, and 4x2) -> degraded writes & reads must succeed!
-    let victim = &nodes[rng.gen_range_usize(nodes.len())];
-    cluster.crash_node(victim);
-    trace.push(format!("crash:{victim}"));
+    // 2. Degraded fault tolerance & sub-quorum fail-closed verification:
+    //    - Multi-node (4x4, 3x2, 4x2): crash 1 node -> degraded write/read succeed; partition halves -> minority write fails closed.
+    //    - Single-node multi-disk (1x4 SNMD): take 1 drive offline -> degraded write/read succeed; take 2 drives offline -> write fails closed (2 < W=3) while read succeeds (2 >= R=2).
+    //    - Single-node single-disk (1x1 SNSD): reboot preserves fsynced data; offline sole drive -> write & read fail closed.
+    if nodes.len() >= 2 {
+        let victim = &nodes[rng.gen_range_usize(nodes.len())];
+        cluster.crash_node(victim);
+        trace.push(format!("crash:{victim}"));
 
-    let live_nodes: Vec<String> = nodes.iter().filter(|n| *n != victim).cloned().collect();
-    for key in &keys {
-        let via = &live_nodes[rng.gen_range_usize(live_nodes.len())];
-        let payload = deterministic_payload(rng, 512, 3072);
-        let full = format!("{bucket}/{key}");
-        let hash = oracle.record_submitted_payload(&full, &payload);
-        let put = cluster
-            .put_object(via, bucket, key, &payload, PutConditions::default())
-            .await;
-        match put {
-            Ok(res) => {
-                oracle.record_acked_put(&full, res.generation, res.version_id, hash);
-                trace.push(format!("degraded_put:{full}:g{}", res.generation));
+        let live_nodes: Vec<String> = nodes.iter().filter(|n| *n != victim).cloned().collect();
+        for key in &keys {
+            let via = &live_nodes[rng.gen_range_usize(live_nodes.len())];
+            let payload = deterministic_payload(rng, 512, 3072);
+            let full = format!("{bucket}/{key}");
+            let hash = oracle.record_submitted_payload(&full, &payload);
+            let put = cluster
+                .put_object(via, bucket, key, &payload, PutConditions::default())
+                .await;
+            match put {
+                Ok(res) => {
+                    oracle.record_acked_put(&full, res.generation, res.version_id, hash);
+                    trace.push(format!("degraded_put:{full}:g{}", res.generation));
+                }
+                Err(e) => {
+                    oracle.record_violation(
+                        "degraded_write_availability",
+                        &full,
+                        format!("single-node loss should retain write quorum: {e}"),
+                    );
+                }
             }
-            Err(e) => {
-                oracle.record_violation(
+            ops += 1;
+
+            let reader = &live_nodes[rng.gen_range_usize(live_nodes.len())];
+            match cluster.get_object(reader, bucket, key).await {
+                Ok(got) => oracle.check_get_result(&full, &got),
+                Err(e) => oracle.record_violation(
+                    "degraded_read_availability",
+                    &full,
+                    format!("single-node loss should retain read quorum: {e}"),
+                ),
+            }
+            ops += 1;
+        }
+
+        cluster.heal_infrastructure();
+        let mid = nodes.len() / 2;
+        let minority = nodes[..mid].to_vec();
+        let majority = nodes[mid..].to_vec();
+        cluster.network.partition_groups(&minority, &majority);
+        trace.push(format!("partition:{minority:?}|{majority:?}"));
+
+        let minority_node = &minority[0];
+        let split_put = cluster
+            .put_object(
+                minority_node,
+                bucket,
+                &keys[0],
+                b"illegal-minority-write",
+                PutConditions::default(),
+            )
+            .await;
+        cluster.probes.always(
+            "invariant.minority_partition_rejects_write",
+            split_put.is_err(),
+            json!({"minority": minority, "outcome": format!("{split_put:?}")}),
+        );
+        if split_put.is_ok() {
+            oracle.record_violation(
+                "quorum_safety",
+                format!("{bucket}/{}", keys[0]),
+                "write succeeded on minority partition",
+            );
+        }
+        ops += 1;
+    } else if cluster.topology.total_drives >= 4 {
+        // SNMD (1x4): 1 drive offline retains write quorum (3 >= W=3) and read quorum (3 >= R=2).
+        let d_off = rng.gen_range_usize(cluster.topology.drives_per_node);
+        cluster.set_drive_offline(&nodes[0], d_off, true);
+        trace.push(format!("snmd_offline_drive:{}:data{}", nodes[0], d_off + 1));
+
+        for key in &keys {
+            let payload = deterministic_payload(rng, 512, 3072);
+            let full = format!("{bucket}/{key}");
+            let hash = oracle.record_submitted_payload(&full, &payload);
+            match cluster
+                .put_object(&nodes[0], bucket, key, &payload, PutConditions::default())
+                .await
+            {
+                Ok(res) => {
+                    oracle.record_acked_put(&full, res.generation, res.version_id, hash);
+                    trace.push(format!("degraded_put:{full}:g{}", res.generation));
+                }
+                Err(e) => oracle.record_violation(
                     "degraded_write_availability",
                     &full,
-                    format!("single-node loss should retain write quorum: {e}"),
-                );
+                    format!("1-drive loss on SNMD should retain write quorum: {e}"),
+                ),
             }
+            ops += 1;
+            match cluster.get_object(&nodes[0], bucket, key).await {
+                Ok(got) => oracle.check_get_result(&full, &got),
+                Err(e) => oracle.record_violation(
+                    "degraded_read_availability",
+                    &full,
+                    format!("1-drive loss on SNMD should retain read quorum: {e}"),
+                ),
+            }
+            ops += 1;
         }
-        ops += 1;
 
-        // Read from another surviving node must return exact new payload.
-        let reader = &live_nodes[rng.gen_range_usize(live_nodes.len())];
-        match cluster.get_object(reader, bucket, key).await {
-            Ok(got) => oracle.check_get_result(&full, &got),
+        // 2 drives offline on 1x4: write MUST fail closed (2 < W=3), read STILL works (2 >= R=2)!
+        let d_off2 = (d_off + 1) % cluster.topology.drives_per_node;
+        cluster.set_drive_offline(&nodes[0], d_off2, true);
+        let sub_q_put = cluster
+            .put_object(
+                &nodes[0],
+                bucket,
+                &keys[0],
+                b"illegal-subquorum-write",
+                PutConditions::default(),
+            )
+            .await;
+        cluster.probes.always(
+            "invariant.minority_partition_rejects_write",
+            sub_q_put.is_err(),
+            json!({"offline_drives": [d_off, d_off2]}),
+        );
+        if sub_q_put.is_ok() {
+            oracle.record_violation(
+                "quorum_safety",
+                format!("{bucket}/{}", keys[0]),
+                "SNMD write succeeded below write quorum",
+            );
+        }
+        match cluster.get_object(&nodes[0], bucket, &keys[0]).await {
+            Ok(got) => oracle.check_get_result(&format!("{bucket}/{}", keys[0]), &got),
             Err(e) => oracle.record_violation(
                 "degraded_read_availability",
-                &full,
-                format!("single-node loss should retain read quorum: {e}"),
+                format!("{bucket}/{}", keys[0]),
+                format!("2-drive loss on 1x4 must retain read quorum (R=2): {e}"),
             ),
         }
-        ops += 1;
-    }
-
-    // 3. Partition into halves (loses write quorum on both sides in 4x4/4x2, or minority side in 3x2) -> minority writes MUST fail closed!
-    cluster.heal_infrastructure();
-    let mid = nodes.len() / 2;
-    let minority = nodes[..mid].to_vec();
-    let majority = nodes[mid..].to_vec();
-    cluster.network.partition_groups(&minority, &majority);
-    trace.push(format!("partition:{minority:?}|{majority:?}"));
-
-    let minority_node = &minority[0];
-    let split_put = cluster
-        .put_object(
-            minority_node,
-            bucket,
-            &keys[0],
-            b"illegal-minority-write",
-            PutConditions::default(),
-        )
-        .await;
-    cluster.probes.always(
-        "invariant.minority_partition_rejects_write",
-        split_put.is_err(),
-        json!({"minority": minority, "outcome": format!("{split_put:?}")}),
-    );
-    if split_put.is_ok() {
-        oracle.record_violation(
-            "quorum_safety",
-            format!("{bucket}/{}", keys[0]),
-            "write succeeded on minority partition",
+        ops += 2;
+    } else {
+        // SNSD (1x1): reboot preserves fsynced data; taking the sole drive offline fails closed.
+        cluster.crash_node(&nodes[0]);
+        cluster.restart_node(&nodes[0]);
+        trace.push(format!("snsd_reboot:{}", nodes[0]));
+        for key in &keys {
+            let full = format!("{bucket}/{key}");
+            match cluster.get_object(&nodes[0], bucket, key).await {
+                Ok(got) => oracle.check_get_result(&full, &got),
+                Err(e) => oracle.record_violation(
+                    "snsd_reboot_durability",
+                    &full,
+                    format!("fsynced key lost across SNSD reboot: {e}"),
+                ),
+            }
+            let payload = deterministic_payload(rng, 512, 3072);
+            let hash = oracle.record_submitted_payload(&full, &payload);
+            let res = cluster
+                .put_object(&nodes[0], bucket, key, &payload, PutConditions::default())
+                .await
+                .expect("SNSD overwrite after reboot");
+            oracle.record_acked_put(&full, res.generation, res.version_id, hash);
+            ops += 2;
+        }
+        cluster.set_drive_offline(&nodes[0], 0, true);
+        let offline_put = cluster
+            .put_object(
+                &nodes[0],
+                bucket,
+                &keys[0],
+                b"illegal-offline-write",
+                PutConditions::default(),
+            )
+            .await;
+        let offline_get = cluster.get_object(&nodes[0], bucket, &keys[0]).await;
+        cluster.probes.always(
+            "invariant.minority_partition_rejects_write",
+            offline_put.is_err() && offline_get.is_err(),
+            json!({"snsd_offline": true}),
         );
+        if offline_put.is_ok() || offline_get.is_ok() {
+            oracle.record_violation(
+                "quorum_safety",
+                format!("{bucket}/{}", keys[0]),
+                "SNSD operation succeeded while sole drive was offline",
+            );
+        }
+        ops += 2;
     }
-    ops += 1;
 
     // 4. Heal, delete one object, verify delete marker & ListObjectsV2 consistency.
     cluster.heal_infrastructure();
+    let reader_node = &nodes[1 % nodes.len()];
     let del_key = &keys[keys.len() - 1];
     let del_full = format!("{bucket}/{del_key}");
     let del = cluster
@@ -1034,7 +1155,7 @@ async fn scenario_erasure_quorum(
     oracle.record_acked_delete(&del_full, del.generation, del.version_id);
     ops += 1;
 
-    match cluster.get_object(&nodes[1], bucket, del_key).await {
+    match cluster.get_object(reader_node, bucket, del_key).await {
         Err(StoreError::NotFound(_)) => oracle.check_read_not_found(&del_full),
         other => oracle.record_violation(
             "delete_visibility",
@@ -1067,7 +1188,7 @@ async fn scenario_erasure_quorum(
         Ok(put) => {
             let digest = oracle.record_submitted_payload(&del_full, replacement);
             oracle.record_acked_put(&del_full, put.generation, put.version_id, digest);
-            match cluster.get_object(&nodes[1], bucket, del_key).await {
+            match cluster.get_object(reader_node, bucket, del_key).await {
                 Ok(got) => oracle.check_get_result(&del_full, &got),
                 Err(err) => {
                     oracle.record_violation("recreate_visibility", &del_full, err.to_string())
@@ -1210,45 +1331,82 @@ async fn scenario_bitrot_heal(
         .expect("put before bitrot");
     oracle.record_acked_put(&full, put.generation, put.version_id.clone(), hash);
 
-    // Corrupt exactly `parity_shards` distinct drives — the maximum recoverable fault budget!
-    let slots = cluster.drive_slots();
-    let mut chosen = Vec::new();
-    let mut pool: Vec<usize> = (0..slots.len()).collect();
-    for _ in 0..cluster.topology.parity_shards {
-        let pick = rng.gen_range_usize(pool.len());
-        let slot_idx = pool.swap_remove(pick);
-        let (ref node_id, drive_idx, _) = slots[slot_idx];
+    if cluster.topology.parity_shards == 0 {
+        // SNSD (1x1, parity=0): bitrot on the sole drive MUST be detected via SHA-256
+        // and fail closed (NEVER silently return corrupted bytes!).
+        let slots = cluster.drive_slots();
+        let (ref node_id, drive_idx, _) = slots[0];
         assert!(cluster.inject_object_bitrot(node_id, drive_idx, bucket, key, &put.version_id));
-        chosen.push(format!("{node_id}:data{}", drive_idx + 1));
-    }
-    trace.push(format!("bitrot_corrupted:{chosen:?}"));
+        trace.push(format!("snsd_bitrot_detected:{node_id}:data1"));
 
-    // Read must detect all corrupted shards via SHA-256 and reconstruct bit-exact payload!
-    let got = cluster
-        .get_object(&nodes[nodes.len() - 1], bucket, key)
-        .await
-        .expect("RS must transparently recover from parity_shards bitrotted drives");
-    oracle.check_get_result(&full, &got);
-
-    // Run online heal and confirm every bitrotted drive is repaired cleanly.
-    let healed = cluster
-        .heal_object(&nodes[0], bucket, key)
-        .await
-        .expect("heal must succeed");
-    cluster.probes.always(
-        "invariant.bitrot_heal_repairs_all_corrupt_drives",
-        healed == cluster.topology.parity_shards,
-        json!({"healed": healed, "parity": cluster.topology.parity_shards}),
-    );
-    if healed != cluster.topology.parity_shards {
-        oracle.record_violation(
-            "bitrot_heal_count",
-            &full,
-            format!(
-                "expected {} healed drives, got {healed}",
-                cluster.topology.parity_shards
-            ),
+        let got = cluster.get_object(&nodes[0], bucket, key).await;
+        let failed_closed = matches!(got, Err(StoreError::ReadQuorumNotMet { .. }));
+        cluster.probes.always(
+            "invariant.bitrot_heal_repairs_all_corrupt_drives",
+            failed_closed,
+            json!({"parity": 0, "failed_closed": failed_closed}),
         );
+        if !failed_closed {
+            oracle.record_violation(
+                "snsd_silent_corruption",
+                &full,
+                format!("1x1 bitrot must fail closed, got {got:?}"),
+            );
+        }
+        // Fresh overwrite restores clean object on SNSD.
+        let fresh = deterministic_payload(rng, 2048, 4096);
+        let fresh_hash = oracle.record_submitted_payload(&full, &fresh);
+        let p2 = cluster
+            .put_object(&nodes[0], bucket, key, &fresh, PutConditions::default())
+            .await
+            .expect("SNSD overwrite restores healthy object");
+        oracle.record_acked_put(&full, p2.generation, p2.version_id, fresh_hash);
+        let verify = cluster
+            .get_object(&nodes[0], bucket, key)
+            .await
+            .expect("verify restored SNSD object");
+        oracle.check_get_result(&full, &verify);
+    } else {
+        // Corrupt exactly `parity_shards` distinct drives — the maximum recoverable fault budget!
+        let slots = cluster.drive_slots();
+        let mut chosen = Vec::new();
+        let mut pool: Vec<usize> = (0..slots.len()).collect();
+        for _ in 0..cluster.topology.parity_shards {
+            let pick = rng.gen_range_usize(pool.len());
+            let slot_idx = pool.swap_remove(pick);
+            let (ref node_id, drive_idx, _) = slots[slot_idx];
+            assert!(cluster.inject_object_bitrot(node_id, drive_idx, bucket, key, &put.version_id));
+            chosen.push(format!("{node_id}:data{}", drive_idx + 1));
+        }
+        trace.push(format!("bitrot_corrupted:{chosen:?}"));
+
+        // Read must detect all corrupted shards via SHA-256 and reconstruct bit-exact payload!
+        let got = cluster
+            .get_object(&nodes[nodes.len() - 1], bucket, key)
+            .await
+            .expect("RS must transparently recover from parity_shards bitrotted drives");
+        oracle.check_get_result(&full, &got);
+
+        // Run online heal and confirm every bitrotted drive is repaired cleanly.
+        let healed = cluster
+            .heal_object(&nodes[0], bucket, key)
+            .await
+            .expect("heal must succeed");
+        cluster.probes.always(
+            "invariant.bitrot_heal_repairs_all_corrupt_drives",
+            healed == cluster.topology.parity_shards,
+            json!({"healed": healed, "parity": cluster.topology.parity_shards}),
+        );
+        if healed != cluster.topology.parity_shards {
+            oracle.record_violation(
+                "bitrot_heal_count",
+                &full,
+                format!(
+                    "expected {} healed drives, got {healed}",
+                    cluster.topology.parity_shards
+                ),
+            );
+        }
     }
 
     cluster.sweep_tmp_orphans(&nodes[0]).await;
@@ -1310,10 +1468,25 @@ async fn scenario_multipart_commit(
     cluster
         .crashes
         .arm(CrashPoint::MultipartBeforeCommitRename, &full);
-    let completed = cluster
-        .complete_multipart(&nodes[0], &upload_id)
-        .await
-        .expect("complete_multipart must tolerate 1 crashed drive within write quorum");
+    let completed = match cluster.complete_multipart(&nodes[0], &upload_id).await {
+        Ok(res) => res,
+        Err(_) if cluster.topology.total_drives == 1 => {
+            // On 1x1 SNSD (W=1), crashing the sole drive aborts commit cleanly leaving v1 intact;
+            // retrying CompleteMultipartUpload must then succeed!
+            let still_v1 = cluster
+                .get_object(&nodes[0], bucket, key)
+                .await
+                .expect("v1 intact after SNSD multipart crash");
+            oracle.check_get_result(&full, &still_v1);
+            cluster
+                .complete_multipart(&nodes[0], &upload_id)
+                .await
+                .expect("SNSD multipart retry must succeed")
+        }
+        Err(e) => {
+            panic!("complete_multipart must tolerate 1 crashed drive within write quorum: {e}")
+        }
+    };
     oracle.record_acked_put(&full, completed.generation, completed.version_id, mp_hash);
     trace.push(format!(
         "multipart_complete:{full}:g{}",
@@ -1363,7 +1536,7 @@ async fn scenario_distributed_lock_skew(
 
     // Acquire monotonic-clock quorum lock from n1.
     let c1 = cluster.lock_client(&nodes[0]);
-    let c2 = cluster.lock_client(&nodes[1]);
+    let c2 = cluster.lock_client(&nodes[1 % nodes.len()]);
 
     let lease1 = c1
         .acquire(resource, "owner-1", 5_000, false)
@@ -1654,7 +1827,7 @@ async fn apply_fault(
         | FaultAction::DriveTailTruncate {
             node, drive_idx, ..
         } => {
-            if keys.is_empty() {
+            if keys.is_empty() || cluster.topology.parity_shards == 0 {
                 return;
             }
             // Keep injected unhealed corruptions within RS parity budget between scrubs.

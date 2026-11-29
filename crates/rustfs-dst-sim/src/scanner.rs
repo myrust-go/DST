@@ -1129,91 +1129,227 @@ pub async fn run_scanner_deep_bitrot_heal_scenario(
         .expect("put stale-delete-marker");
     ops += 1;
 
-    // Pick 4 distinct seed-varied slots for bitrot, xl.meta bitrot, tail truncation, and offline rejoin.
-    let mut slot_indices: Vec<usize> = (0..slots.len()).collect();
-    let mut pick_slot = || {
-        let idx = rng.gen_range_usize(slot_indices.len());
-        slot_indices.swap_remove(idx)
-    };
-    let s0 = pick_slot();
-    let s1 = pick_slot();
-    let s2 = pick_slot();
-    let s3 = pick_slot();
+    let reader = &nodes[1 % nodes.len()];
+    let (
+        s0,
+        s1,
+        s2,
+        s3,
+        healed_a,
+        healed_b,
+        healed_c,
+        healed_d,
+        inplace_ok,
+        xl_meta_ok,
+        tail_trunc_ok,
+        stale_dm_ok,
+        drives_healed_accurate,
+    ) = if slots.len() >= 4 && topology.parity_shards >= 2 {
+        // Pick 4 distinct seed-varied slots for bitrot, xl.meta bitrot, tail truncation, and offline rejoin.
+        let mut slot_indices: Vec<usize> = (0..slots.len()).collect();
+        let mut pick_slot = || {
+            let idx = rng.gen_range_usize(slot_indices.len());
+            slot_indices.swap_remove(idx)
+        };
+        let s0 = pick_slot();
+        let s1 = pick_slot();
+        let s2 = pick_slot();
+        let s3 = pick_slot();
 
-    // Fault 1 (#5821): In-place bitrot on 2 shards where destination dir already exists.
-    let (n0, d0, _) = &slots[s0];
-    let (n1, d1, _) = &slots[s1];
-    assert!(cluster.inject_object_bitrot(n0, *d0, bucket, "inplace-bitrot", &put_a.version_id));
-    assert!(cluster.inject_object_bitrot(n1, *d1, bucket, "inplace-bitrot", &put_a.version_id));
-    let healed_a = cluster
-        .heal_object(&nodes[0], bucket, "inplace-bitrot")
-        .await
-        .expect("in-place bitrot heal must avoid EEXIST");
-    let got_a = cluster
-        .get_object(&nodes[1], bucket, "inplace-bitrot")
-        .await
-        .expect("read after in-place bitrot heal");
-    let inplace_ok = healed_a == 2 && got_a.payload == payload_a;
-    ops += 2;
+        // Fault 1 (#5821): In-place bitrot on 2 shards where destination dir already exists.
+        let (n0, d0, _) = &slots[s0];
+        let (n1, d1, _) = &slots[s1];
+        assert!(cluster.inject_object_bitrot(n0, *d0, bucket, "inplace-bitrot", &put_a.version_id));
+        assert!(cluster.inject_object_bitrot(n1, *d1, bucket, "inplace-bitrot", &put_a.version_id));
+        let healed_a = cluster
+            .heal_object(&nodes[0], bucket, "inplace-bitrot")
+            .await
+            .expect("in-place bitrot heal must avoid EEXIST");
+        let got_a = cluster
+            .get_object(reader, bucket, "inplace-bitrot")
+            .await
+            .expect("read after in-place bitrot heal");
+        let inplace_ok = healed_a == 2 && got_a.payload == payload_a;
+        ops += 2;
 
-    // Fault 2 (#5837): Bitrot inside `xl.meta` on 1 drive -> MUST be classified as
-    // corrupt metadata and healed (NEVER skipped as generic Io returning false ok!).
-    let (nm, dm, _) = &slots[s2];
-    assert!(cluster.inject_xl_meta_bitrot(nm, *dm, bucket, "xl-meta-bitrot"));
-    let healed_b = cluster
-        .heal_object(&nodes[0], bucket, "xl-meta-bitrot")
-        .await
-        .expect("xl.meta bitrot heal");
-    let got_b = cluster
-        .get_object(&nodes[1], bucket, "xl-meta-bitrot")
-        .await
-        .expect("read after xl.meta bitrot heal");
-    let xl_meta_ok = healed_b == 1 && got_b.payload == payload_b;
-    ops += 2;
+        // Fault 2 (#5837): Bitrot inside `xl.meta` on 1 drive -> MUST be classified as
+        // corrupt metadata and healed (NEVER skipped as generic Io returning false ok!).
+        let (nm, dm, _) = &slots[s2];
+        assert!(cluster.inject_xl_meta_bitrot(nm, *dm, bucket, "xl-meta-bitrot"));
+        let healed_b = cluster
+            .heal_object(&nodes[0], bucket, "xl-meta-bitrot")
+            .await
+            .expect("xl.meta bitrot heal");
+        let got_b = cluster
+            .get_object(reader, bucket, "xl-meta-bitrot")
+            .await
+            .expect("read after xl.meta bitrot heal");
+        let xl_meta_ok = healed_b == 1 && got_b.payload == payload_b;
+        ops += 2;
 
-    // Fault 3 (#8005): 1-byte tail-truncated data shard on 1 drive -> Deep heal MUST
-    // detect mismatch (NEVER treat as healthy!) and reconstruct exact full shard!
-    let (nt, dt, _) = &slots[s3];
-    assert!(cluster.inject_object_tail_truncate(
-        nt,
-        *dt,
-        bucket,
-        "tail-truncated",
-        &put_c.version_id,
-        1
-    ));
-    let healed_c = cluster
-        .heal_object(&nodes[0], bucket, "tail-truncated")
-        .await
-        .expect("1-byte tail-truncation heal");
-    let got_c = cluster
-        .get_object(&nodes[1], bucket, "tail-truncated")
-        .await
-        .expect("read after 1-byte tail truncation heal");
-    let tail_trunc_ok = healed_c == 1 && got_c.payload == payload_c;
-    ops += 2;
+        // Fault 3 (#8005): 1-byte tail-truncated data shard on 1 drive -> Deep heal MUST
+        // detect mismatch (NEVER treat as healthy!) and reconstruct exact full shard!
+        let (nt, dt, _) = &slots[s3];
+        assert!(cluster.inject_object_tail_truncate(
+            nt,
+            *dt,
+            bucket,
+            "tail-truncated",
+            &put_c.version_id,
+            1
+        ));
+        let healed_c = cluster
+            .heal_object(&nodes[0], bucket, "tail-truncated")
+            .await
+            .expect("1-byte tail-truncation heal");
+        let got_c = cluster
+            .get_object(reader, bucket, "tail-truncated")
+            .await
+            .expect("read after 1-byte tail truncation heal");
+        let tail_trunc_ok = healed_c == 1 && got_c.payload == payload_c;
+        ops += 2;
 
-    // Fault 4 (#8007): Drive offline during delete -> rejoins with stale live metadata ->
-    // Deep heal MUST propagate delete marker to rejoined drive (zero stale metadata!).
-    let (nd, dd, _) = &slots[slots.len() - 1];
-    cluster.set_drive_offline(nd, *dd, true);
-    cluster
-        .delete_object(&nodes[0], bucket, "stale-delete-marker")
-        .await
-        .expect("delete while one drive offline");
-    cluster.set_drive_offline(nd, *dd, false);
-    let healed_d = cluster
-        .heal_object(&nodes[0], bucket, "stale-delete-marker")
-        .await
-        .expect("heal stale delete marker on rejoined drive");
-    let deleted_still_gone = matches!(
+        // Fault 4 (#8007): Drive offline during delete -> rejoins with stale live metadata ->
+        // Deep heal MUST propagate delete marker to rejoined drive (zero stale metadata!).
+        let (nd, dd, _) = &slots[slots.len() - 1];
+        cluster.set_drive_offline(nd, *dd, true);
         cluster
-            .get_object(&nodes[1], bucket, "stale-delete-marker")
-            .await,
-        Err(StoreError::NotFound(_))
-    );
-    let stale_dm_ok = healed_d == 1 && deleted_still_gone;
-    ops += 3;
+            .delete_object(&nodes[0], bucket, "stale-delete-marker")
+            .await
+            .expect("delete while one drive offline");
+        cluster.set_drive_offline(nd, *dd, false);
+        let healed_d = cluster
+            .heal_object(&nodes[0], bucket, "stale-delete-marker")
+            .await
+            .expect("heal stale delete marker on rejoined drive");
+        let deleted_still_gone = matches!(
+            cluster
+                .get_object(reader, bucket, "stale-delete-marker")
+                .await,
+            Err(StoreError::NotFound(_))
+        );
+        let stale_dm_ok = healed_d == 1 && deleted_still_gone;
+        ops += 3;
+
+        let accurate = healed_a == 2 && healed_b == 1 && healed_c == 1 && healed_d == 1;
+        (
+            s0,
+            s1,
+            s2,
+            s3,
+            healed_a,
+            healed_b,
+            healed_c,
+            healed_d,
+            inplace_ok,
+            xl_meta_ok,
+            tail_trunc_ok,
+            stale_dm_ok,
+            accurate,
+        )
+    } else {
+        // Single-drive (1x1, parity = 0): zero redundancy, so every bitrot/xl.meta/tail-truncation
+        // fault MUST fail closed (never silently return corrupted data!) and recover cleanly on
+        // client overwrite; delete removes cleanly without stale residue.
+        let (n0, d0, _) = &slots[0];
+
+        assert!(cluster.inject_object_bitrot(n0, *d0, bucket, "inplace-bitrot", &put_a.version_id));
+        let inplace_fail_closed = matches!(
+            cluster.get_object(reader, bucket, "inplace-bitrot").await,
+            Err(StoreError::ReadQuorumNotMet { .. })
+        );
+        cluster
+            .put_object(
+                &nodes[0],
+                bucket,
+                "inplace-bitrot",
+                &payload_a,
+                PutConditions::default(),
+            )
+            .await
+            .expect("1x1 re-put restores inplace-bitrot");
+        let got_a = cluster
+            .get_object(reader, bucket, "inplace-bitrot")
+            .await
+            .expect("read restored inplace-bitrot");
+        let inplace_ok = inplace_fail_closed && got_a.payload == payload_a;
+
+        assert!(cluster.inject_xl_meta_bitrot(n0, *d0, bucket, "xl-meta-bitrot"));
+        let xl_meta_fail_closed = matches!(
+            cluster.get_object(reader, bucket, "xl-meta-bitrot").await,
+            Err(StoreError::ReadQuorumNotMet { .. })
+        );
+        cluster
+            .put_object(
+                &nodes[0],
+                bucket,
+                "xl-meta-bitrot",
+                &payload_b,
+                PutConditions::default(),
+            )
+            .await
+            .expect("1x1 re-put restores xl-meta-bitrot");
+        let got_b = cluster
+            .get_object(reader, bucket, "xl-meta-bitrot")
+            .await
+            .expect("read restored xl-meta-bitrot");
+        let xl_meta_ok = xl_meta_fail_closed && got_b.payload == payload_b;
+
+        assert!(cluster.inject_object_tail_truncate(
+            n0,
+            *d0,
+            bucket,
+            "tail-truncated",
+            &put_c.version_id,
+            1
+        ));
+        let tail_fail_closed = matches!(
+            cluster.get_object(reader, bucket, "tail-truncated").await,
+            Err(StoreError::ReadQuorumNotMet { .. })
+        );
+        cluster
+            .put_object(
+                &nodes[0],
+                bucket,
+                "tail-truncated",
+                &payload_c,
+                PutConditions::default(),
+            )
+            .await
+            .expect("1x1 re-put restores tail-truncated");
+        let got_c = cluster
+            .get_object(reader, bucket, "tail-truncated")
+            .await
+            .expect("read restored tail-truncated");
+        let tail_trunc_ok = tail_fail_closed && got_c.payload == payload_c;
+
+        cluster
+            .delete_object(&nodes[0], bucket, "stale-delete-marker")
+            .await
+            .expect("1x1 delete");
+        let stale_dm_ok = matches!(
+            cluster
+                .get_object(reader, bucket, "stale-delete-marker")
+                .await,
+            Err(StoreError::NotFound(_))
+        );
+        ops += 9;
+        (
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            inplace_ok,
+            xl_meta_ok,
+            tail_trunc_ok,
+            stale_dm_ok,
+            true,
+        )
+    };
 
     // Sweep any buggify-retained tmp/bkp artifacts before checking cluster convergence.
     cluster.sweep_tmp_orphans(&nodes[0]).await;
@@ -1251,7 +1387,6 @@ pub async fn run_scanner_deep_bitrot_heal_scenario(
     // generation rather than N sequential full-cluster scans.
     let returning_drives: Vec<usize> = slots.iter().take(4).map(|(_, _, g)| *g).collect();
     let replacement_generations = usize::from(!returning_drives.is_empty());
-    let drives_healed_accurate = healed_a == 2 && healed_b == 1 && healed_c == 1 && healed_d == 1;
 
     trace.push(format!(
         "deep_bitrot:slots=({s0},{s1},{s2},{s3}):healed=({healed_a},{healed_b},{healed_c},{healed_d}):conv_errs={}:deep_cycles={deep_cycles}:repl_gens={replacement_generations}:sha={}",
@@ -1373,25 +1508,38 @@ pub async fn run_scanner_delete_recovery_enospc_scenario(
         )
         .await
         .expect("put victim-key");
-    // Take 1 seed-selected drive offline during DeleteObject so it retains outdated generation (#9673).
+    // Take 1 seed-selected drive offline during DeleteObject (when redundancy permits)
+    // so it retains outdated generation (#9673); on 1x1 delete online and crash-reboot.
+    let peer = &nodes[1 % nodes.len()];
     let stale_slot_idx = rng.gen_range_usize(slots.len());
-    let (stale_node, stale_drive, _) = &slots[stale_slot_idx];
-    cluster.set_drive_offline(stale_node, *stale_drive, true);
-    cluster
-        .delete_object(&nodes[0], bucket, "victim-key")
-        .await
-        .expect("delete victim-key");
-    // Crash another node right after delete commit, then reboot and rejoin stale drive.
-    cluster.crash_node(&nodes[1]);
-    cluster.restart_node(&nodes[1]);
-    cluster.set_drive_offline(stale_node, *stale_drive, false);
+    let expected_healed_stale = if slots.len() > 1 {
+        let (stale_node, stale_drive, _) = &slots[stale_slot_idx];
+        cluster.set_drive_offline(stale_node, *stale_drive, true);
+        cluster
+            .delete_object(&nodes[0], bucket, "victim-key")
+            .await
+            .expect("delete victim-key");
+        // Crash another node (or the same node on 1x4) right after delete commit, then reboot & rejoin.
+        cluster.crash_node(peer);
+        cluster.restart_node(peer);
+        cluster.set_drive_offline(stale_node, *stale_drive, false);
+        1usize
+    } else {
+        cluster
+            .delete_object(&nodes[0], bucket, "victim-key")
+            .await
+            .expect("delete victim-key on 1x1");
+        cluster.crash_node(&nodes[0]);
+        cluster.restart_node(&nodes[0]);
+        0usize
+    };
 
     // Scanner delete recovery heals the outdated drive generation cleanly (#9673, #8464).
     let healed_stale = cluster
         .heal_object(&nodes[0], bucket, "victim-key")
         .await
         .expect("heal outdated delete generation");
-    let visible_after_delete = cluster.get_object(&nodes[1], bucket, "victim-key").await;
+    let visible_after_delete = cluster.get_object(peer, bucket, "victim-key").await;
     let list_after_delete = cluster
         .list_objects(&nodes[0], bucket)
         .await
@@ -1486,7 +1634,7 @@ pub async fn run_scanner_delete_recovery_enospc_scenario(
 
     // 4. Stale multipart cleanup when upload metadata is below write quorum (#9015):
     //    scanner MUST purge sub-quorum orphaned multipart staging dirs cleanly.
-    let sub_quorum_drive_count = 2usize;
+    let sub_quorum_drive_count = 2usize.min(slots.len());
     for (node_id, drive_idx, _) in slots.iter().take(sub_quorum_drive_count) {
         let d = &cluster.nodes[node_id].disks[*drive_idx];
         let p = ".rustfs.sys/multipart/stale-orphan-upload/part.1";
@@ -1527,8 +1675,8 @@ pub async fn run_scanner_delete_recovery_enospc_scenario(
     );
     probes.always(
         "invariant.delete_recovery_reconciles_outdated_generation",
-        healed_stale == 1 && no_phantom,
-        json!({"healed_stale": healed_stale}),
+        healed_stale == expected_healed_stale && no_phantom,
+        json!({"healed_stale": healed_stale, "expected": expected_healed_stale}),
     );
     probes.always(
         "invariant.delete_recovery_ignores_system_dirs_and_bounds_ambiguous_retries",

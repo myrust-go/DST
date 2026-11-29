@@ -21,6 +21,7 @@
 //! telemetry and bit-exact SHA-256 verification.
 
 use crate::erasure::{encode, reconstruct, sha256_hex};
+use crate::topology::TopologySpec;
 use bytes::Bytes;
 use rustfs_dst_faults::probe::{ProbeRegistry, ProbeStats};
 use rustfs_dst_runtime::disk::{DiskIo, SimDiskIo};
@@ -80,6 +81,476 @@ pub struct TurmoilClusterReport {
     pub verified_reads: u64,
     pub trace_sha256: String,
     pub probes: BTreeMap<String, ProbeStats>,
+}
+
+/// Run a deterministic virtual-TCP erasure-coded simulation inside Tokio `turmoil`
+/// for any supported [`TopologySpec`] (including single-node `1x1` SNSD, single-node
+/// multi-disk `1x4` SNMD, and multi-node `4x4`/`3x2`/`4x2`).
+pub fn run_turmoil_tcp_quorum_sim_for_topology(
+    topology: TopologySpec,
+    seed: u64,
+) -> Result<TurmoilClusterReport, String> {
+    if topology.nodes == 1 {
+        return run_turmoil_single_node_sim(topology, seed);
+    }
+    run_turmoil_tcp_quorum_sim(topology.nodes, seed)
+}
+
+fn run_turmoil_single_node_sim(
+    topology: TopologySpec,
+    seed: u64,
+) -> Result<TurmoilClusterReport, String> {
+    let rng = SimRng::from_seed(seed).fork("turmoil-single-node");
+    let probes = ProbeRegistry::new();
+    probes.register_catalog(
+        &[
+            "turmoil.single_node_tcp_write_read_ok",
+            "turmoil.single_node_quorum_or_offline_rejected",
+            "turmoil.held_link_timeout_verified",
+            "turmoil.host_bounce_crash_survived",
+        ],
+        &[],
+    );
+
+    let min_lat_ms = 1 + rng.gen_range_usize(4) as u64;
+    let max_lat_ms = min_lat_ms + 6 + rng.gen_range_usize(12) as u64;
+    let cfg = TurmoilConfig {
+        seed,
+        simulation_duration: Duration::from_secs(45),
+        min_message_latency: Duration::from_millis(min_lat_ms),
+        max_message_latency: Duration::from_millis(max_lat_ms),
+        fail_rate: 0.005 * (1 + rng.gen_range_usize(3)) as f64,
+        repair_rate: 0.8,
+    };
+    let mut sim = build_turmoil_sim(&cfg);
+
+    let drive_count = topology.drives_per_node.max(1);
+    let disks: Vec<Arc<SimDiskIo>> = (0..drive_count)
+        .map(|i| {
+            Arc::new(SimDiskIo::new(
+                format!("turmoil-n1-d{i}"),
+                rng.fork(&format!("n1-d{i}")),
+            ))
+        })
+        .collect();
+    let disks_for_host = disks.clone();
+    let disks_for_client = disks.clone();
+
+    sim.host("n1", move || {
+        let disks = disks_for_host.clone();
+        async move {
+            let listener = turmoil::net::TcpListener::bind(("0.0.0.0", RPC_PORT)).await?;
+            loop {
+                let (mut stream, _peer) = listener.accept().await?;
+                let disks = disks.clone();
+                tokio::spawn(async move {
+                    if let Ok(req) = read_frame(&mut stream).await {
+                        let resp = handle_turmoil_single_node_rpc(&disks, req).await;
+                        let _ = write_frame(&mut stream, &resp).await;
+                    }
+                });
+            }
+        }
+    });
+
+    let report_slot = Arc::new(Mutex::new(None::<TurmoilClusterReport>));
+    let report_out = Arc::clone(&report_slot);
+    let bounce_phase = Arc::new(AtomicU8::new(0));
+    let bounce_phase_client = Arc::clone(&bounce_phase);
+    let client_rng = rng.fork("client");
+    let client_probes = probes.clone();
+
+    sim.client("client", async move {
+        let addr = format!("n1:{RPC_PORT}");
+        let k = topology.data_shards;
+        let m = topology.parity_shards;
+        let w = topology.write_quorum;
+        let r = topology.read_quorum;
+        let timeout = Duration::from_millis(350);
+        let mut trace = vec![format!(
+            "single_node:topo={}:drives={drive_count}:k={k}:m={m}:W={w}:R={r}:seed={seed}",
+            topology.name
+        )];
+        let mut committed = 0u64;
+        let mut rejected = 0u64;
+        let mut reads = 0u64;
+
+        let make_payload = |tag: &str| -> Vec<u8> {
+            let len = 256 + client_rng.gen_range_usize(512);
+            let mut buf = vec![0u8; len];
+            client_rng.fill_bytes(&mut buf);
+            buf.extend_from_slice(tag.as_bytes());
+            buf
+        };
+
+        #[allow(clippy::too_many_arguments)]
+        async fn node_put(
+            addr: &str,
+            drive_count: usize,
+            k: usize,
+            m: usize,
+            w: usize,
+            timeout: Duration,
+            key: &str,
+            generation: u64,
+            payload: &[u8],
+        ) -> bool {
+            let shards = encode(payload, k, m).expect("rs encode");
+            let payload_sha256 = sha256_hex(payload);
+            let req = SingleNodePutReq {
+                key: key.to_string(),
+                generation,
+                orig_len: payload.len(),
+                payload_sha256,
+                write_quorum: w,
+                shards: (0..drive_count)
+                    .map(|idx| {
+                        (
+                            idx,
+                            shards[idx].sha256_hex.clone(),
+                            shards[idx].bytes.clone(),
+                        )
+                    })
+                    .collect(),
+            };
+            let body = serde_json::to_vec(&req).unwrap();
+            for _ in 0..16 {
+                if let Ok(resp) =
+                    turmoil_rpc_call(addr, RpcFrame::new("sn_put", body.clone()), timeout).await
+                {
+                    return resp.method == "ok";
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            false
+        }
+
+        async fn node_get(
+            addr: &str,
+            k: usize,
+            m: usize,
+            r: usize,
+            timeout: Duration,
+            key: &str,
+        ) -> Option<(u64, Vec<u8>)> {
+            let body = serde_json::to_vec(&ShardGetReq {
+                key: key.to_string(),
+            })
+            .unwrap();
+            for _ in 0..16 {
+                if let Ok(resp) =
+                    turmoil_rpc_call(addr, RpcFrame::new("sn_get", body.clone()), timeout).await
+                {
+                    if resp.method != "found" {
+                        return None;
+                    }
+                    let parsed: Vec<ShardGetResp> = serde_json::from_slice(&resp.payload).ok()?;
+                    let mut by_gen: BTreeMap<u64, Vec<(TurmoilShardMeta, Vec<u8>)>> =
+                        BTreeMap::new();
+                    for item in parsed {
+                        if sha256_hex(&item.shard_bytes) == item.meta.shard_sha256 {
+                            by_gen
+                                .entry(item.meta.generation)
+                                .or_default()
+                                .push((item.meta, item.shard_bytes));
+                        }
+                    }
+                    for (generation, entries) in by_gen.into_iter().rev() {
+                        if entries.len() >= r && entries.len() >= k {
+                            let meta = &entries[0].0;
+                            let shards: Vec<(usize, Vec<u8>)> = entries
+                                .iter()
+                                .map(|(mm, b)| (mm.shard_index, b.clone()))
+                                .collect();
+                            if let Ok(payload) = reconstruct(&shards, k, m, meta.orig_len)
+                                && sha256_hex(&payload) == meta.payload_sha256
+                            {
+                                return Some((generation, payload));
+                            }
+                        }
+                    }
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            None
+        }
+
+        let key = format!("sn-obj-s{seed}");
+        let v1 = make_payload("v1");
+        let v2 = make_payload("v2");
+        let v3_bad = make_payload("v3-offline-reject");
+        let v4 = make_payload("v4-post-bounce");
+
+        // Phase 1: Healthy single-node virtual-TCP PUT & GET.
+        let p1 = node_put(&addr, drive_count, k, m, w, timeout, &key, 1, &v1).await;
+        client_probes.always("turmoil.healthy_rs_put", p1, json!({"topo": topology.name}));
+        assert!(p1, "healthy single-node put");
+        committed += 1;
+        let r1 = node_get(&addr, k, m, r, timeout, &key)
+            .await
+            .expect("read v1");
+        client_probes.always(
+            "turmoil.bit_exact_read",
+            r1 == (1, v1.clone()),
+            json!({"gen": 1}),
+        );
+        assert_eq!(r1, (1, v1));
+        reads += 1;
+        client_probes.reachable(
+            "turmoil.single_node_tcp_write_read_ok",
+            json!({"topo": topology.name}),
+        );
+        trace.push(format!("put:{key}:1:healthy"));
+
+        // Phase 2: Drive-fault tolerance & sub-quorum fail-closed rejection.
+        if drive_count >= 4 {
+            // SNMD 1x4: 1 drive offline -> degraded write (3 >= W=3) & read MUST succeed!
+            let d_off = client_rng.gen_range_usize(drive_count);
+            disks_for_client[d_off].set_offline(true);
+            let p2 = node_put(&addr, drive_count, k, m, w, timeout, &key, 2, &v2).await;
+            client_probes.always(
+                "turmoil.degraded_rs_put",
+                p2,
+                json!({"offline_drive": d_off}),
+            );
+            assert!(p2, "SNMD 1x4 degraded put with 1 offline drive");
+            committed += 1;
+            let r2 = node_get(&addr, k, m, r, timeout, &key)
+                .await
+                .expect("SNMD degraded read v2");
+            assert_eq!(r2, (2, v2.clone()));
+            reads += 1;
+
+            // 2 drives offline -> write MUST fail closed (2 < W=3), read STILL succeeds (2 >= R=2)!
+            let d_off2 = (d_off + 1) % drive_count;
+            disks_for_client[d_off2].set_offline(true);
+            let w3 = node_put(&addr, drive_count, k, m, w, timeout, &key, 3, &v3_bad).await;
+            client_probes.always("turmoil.minority_fails_closed", !w3, json!({}));
+            assert!(!w3, "SNMD 1x4 write with 2 offline drives must fail closed");
+            rejected += 1;
+            let r2_still = node_get(&addr, k, m, r, timeout, &key)
+                .await
+                .expect("SNMD read still works with 2 offline drives (R=2)");
+            assert_eq!(r2_still, (2, v2.clone()));
+            reads += 1;
+            disks_for_client[d_off].set_offline(false);
+            disks_for_client[d_off2].set_offline(false);
+            trace.push(format!("snmd_offline:{d_off},{d_off2}:ok"));
+        } else {
+            // SNSD 1x1: sole drive offline -> write & read MUST fail closed (0 < W=1, 0 < R=1)!
+            disks_for_client[0].set_offline(true);
+            let w_off = node_put(&addr, drive_count, k, m, w, timeout, &key, 2, &v3_bad).await;
+            let r_off = node_get(&addr, k, m, r, timeout, &key).await;
+            client_probes.always(
+                "turmoil.minority_fails_closed",
+                !w_off && r_off.is_none(),
+                json!({}),
+            );
+            assert!(
+                !w_off && r_off.is_none(),
+                "SNSD 1x1 offline drive must fail closed"
+            );
+            rejected += 1;
+            disks_for_client[0].set_offline(false);
+            let p2 = node_put(&addr, drive_count, k, m, w, timeout, &key, 2, &v2).await;
+            assert!(p2, "SNSD put after drive online");
+            committed += 1;
+            trace.push("snsd_offline_fail_closed:ok".to_string());
+        }
+        client_probes.reachable("turmoil.single_node_quorum_or_offline_rejected", json!({}));
+
+        // Phase 3: Hold TCP link -> timeout, then release & read intact v2.
+        turmoil::hold("client", "n1");
+        let held = turmoil_rpc_call(
+            &addr,
+            RpcFrame::new(
+                "sn_get",
+                serde_json::to_vec(&ShardGetReq { key: key.clone() }).unwrap(),
+            ),
+            timeout,
+        )
+        .await;
+        client_probes.always("turmoil.held_links_timeout", held.is_err(), json!({}));
+        assert!(held.is_err());
+        client_probes.reachable("turmoil.held_link_timeout_verified", json!({}));
+        turmoil::release("client", "n1");
+        let after_release = node_get(&addr, k, m, r, timeout, &key)
+            .await
+            .expect("read after release");
+        assert_eq!(after_release, (2, v2.clone()));
+        reads += 1;
+
+        // Phase 4: Bounce n1 + crash_and_reboot() all SimDiskIo drives -> fsynced v2 MUST survive!
+        bounce_phase_client.store(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let after_bounce = node_get(&addr, k, m, r, timeout, &key)
+            .await
+            .expect("fsynced state must survive host bounce");
+        client_probes.always(
+            "turmoil.bounce_preserves_fsynced_state",
+            after_bounce == (2, v2.clone()),
+            json!({}),
+        );
+        assert_eq!(after_bounce, (2, v2));
+        client_probes.reachable("turmoil.host_bounce_crash_survived", json!({"host": "n1"}));
+        reads += 1;
+
+        let p4 = node_put(&addr, drive_count, k, m, w, timeout, &key, 4, &v4).await;
+        assert!(p4, "put v4 after bounce");
+        committed += 1;
+        let r4 = node_get(&addr, k, m, r, timeout, &key)
+            .await
+            .expect("read v4");
+        assert_eq!(r4, (4, v4));
+        reads += 1;
+        trace.push(format!("bounce:n1:v4_ok:sha={}", &sha256_hex(&r4.1)[..12]));
+
+        let mut hasher = Sha256::new();
+        for line in &trace {
+            hasher.update(line.as_bytes());
+            hasher.update(b"\n");
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        *report_out.lock().unwrap() = Some(TurmoilClusterReport {
+            seed,
+            committed_writes: committed,
+            rejected_partition_writes: rejected,
+            verified_reads: reads,
+            trace_sha256: hex,
+            probes: client_probes.snapshot(),
+        });
+        Ok(())
+    });
+
+    loop {
+        if bounce_phase.load(Ordering::SeqCst) == 1 {
+            for disk in &disks {
+                disk.crash_and_reboot();
+            }
+            sim.bounce("n1");
+            bounce_phase.store(2, Ordering::SeqCst);
+        }
+        let finished = sim
+            .step()
+            .map_err(|err| format!("turmoil single-node sim failed: {err}"))?;
+        if finished {
+            break;
+        }
+    }
+
+    report_slot
+        .lock()
+        .unwrap()
+        .take()
+        .ok_or_else(|| "turmoil single-node client did not produce report".to_string())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SingleNodePutReq {
+    key: String,
+    generation: u64,
+    orig_len: usize,
+    payload_sha256: String,
+    write_quorum: usize,
+    shards: Vec<(usize, String, Vec<u8>)>,
+}
+
+async fn handle_turmoil_single_node_rpc(disks: &[Arc<SimDiskIo>], req: RpcFrame) -> RpcFrame {
+    match req.method.as_str() {
+        "sn_put" => {
+            let Ok(p) = serde_json::from_slice::<SingleNodePutReq>(&req.payload) else {
+                return RpcFrame::new("err", Vec::new());
+            };
+            // Phase 1: Stage across online drives; fail closed if < write_quorum!
+            let mut staged = Vec::new();
+            for (idx, shard_sha, shard_bytes) in &p.shards {
+                let Some(disk) = disks.get(*idx) else {
+                    continue;
+                };
+                let dir = format!("obj/{}", p.key);
+                let tmp_meta = format!("{dir}/g{}.xl.meta.tmp", p.generation);
+                let shard_path = format!("{dir}/g{}.part", p.generation);
+                let meta = TurmoilShardMeta {
+                    key: p.key.clone(),
+                    generation: p.generation,
+                    orig_len: p.orig_len,
+                    payload_sha256: p.payload_sha256.clone(),
+                    shard_index: *idx,
+                    shard_sha256: shard_sha.clone(),
+                };
+                if disk.create_dir_all(&dir).await.is_ok()
+                    && disk
+                        .write_file(&shard_path, Bytes::from(shard_bytes.clone()))
+                        .await
+                        .is_ok()
+                    && disk.fsync_file(&shard_path).await.is_ok()
+                    && disk
+                        .write_file(&tmp_meta, Bytes::from(serde_json::to_vec(&meta).unwrap()))
+                        .await
+                        .is_ok()
+                    && disk.fsync_file(&tmp_meta).await.is_ok()
+                    && disk.fsync_dir(&dir).await.is_ok()
+                {
+                    staged.push(*idx);
+                }
+            }
+            if staged.len() < p.write_quorum {
+                return RpcFrame::new("err", Vec::new());
+            }
+            // Phase 2: Commit staged `xl.meta` across staged drives.
+            let mut committed = 0usize;
+            for idx in staged {
+                let disk = &disks[idx];
+                let dir = format!("obj/{}", p.key);
+                let tmp_meta = format!("{dir}/g{}.xl.meta.tmp", p.generation);
+                let meta_path = format!("{dir}/xl.meta");
+                if disk.rename(&tmp_meta, &meta_path).await.is_ok()
+                    && disk.fsync_file(&meta_path).await.is_ok()
+                    && disk.fsync_dir(&dir).await.is_ok()
+                {
+                    committed += 1;
+                }
+            }
+            if committed >= p.write_quorum {
+                RpcFrame::new("ok", b"ok".as_slice())
+            } else {
+                RpcFrame::new("err", Vec::new())
+            }
+        }
+        "sn_get" => {
+            let Ok(g) = serde_json::from_slice::<ShardGetReq>(&req.payload) else {
+                return RpcFrame::new("err", Vec::new());
+            };
+            let mut found = Vec::new();
+            for disk in disks {
+                let dir = format!("obj/{}", g.key);
+                let meta_path = format!("{dir}/xl.meta");
+                if let Ok(meta_bytes) = disk.read_file(&meta_path).await
+                    && let Ok(meta) = serde_json::from_slice::<TurmoilShardMeta>(&meta_bytes)
+                    && let Ok(shard_bytes) = disk
+                        .read_file(&format!("{dir}/g{}.part", meta.generation))
+                        .await
+                {
+                    found.push(ShardGetResp {
+                        meta,
+                        shard_bytes: shard_bytes.to_vec(),
+                    });
+                }
+            }
+            if found.is_empty() {
+                RpcFrame::new("not_found", Vec::new())
+            } else {
+                RpcFrame::new("found", serde_json::to_vec(&found).unwrap())
+            }
+        }
+        _ => RpcFrame::new("err", Vec::new()),
+    }
 }
 
 /// Run a deterministic virtual-TCP erasure-coded quorum cluster inside Tokio `turmoil`.

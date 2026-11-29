@@ -1039,7 +1039,11 @@ impl SimCluster {
                 network.clone(),
                 topology.drives_per_node,
             );
-            let lock_svc = NodeLockService::new(env.clock.clone());
+            let lock_svc = if topology.nodes == 1 {
+                NodeLockService::new_local(env.clock.clone())
+            } else {
+                NodeLockService::new(env.clock.clone())
+            };
             let server = Arc::new(NodeRpcServer {
                 disks: env.disks.clone(),
                 locks: lock_svc.clone(),
@@ -1698,10 +1702,21 @@ impl SimCluster {
             .await
             .map_err(|e| StoreError::LockUnavailable(e.to_string()))?;
 
-        let (healthy_responded, _corrupt, found) = self
+        let (healthy_responded, corrupt, found) = self
             .read_all_metas(via_node, bucket, key, false, None)
             .await;
-        if healthy_responded < self.topology.read_quorum {
+        let has_conditions = conditions.if_none_match_any || conditions.if_match_sha256.is_some();
+        // On zero-parity single-drive deployments (1x1 SNSD), an online drive whose
+        // `xl.meta` suffered unrecoverable bitrot must still allow an unconditional,
+        // non-versioned overwrite/delete so the key is not permanently wedged, while
+        // conditional (CAS) and versioned operations still fail closed.
+        let zero_parity_corrupt_overwrite = self.topology.parity_shards == 0
+            && !has_conditions
+            && !keep_version_history
+            && remove_version_id.is_none()
+            && corrupt > 0
+            && healthy_responded + corrupt >= self.topology.read_quorum;
+        if healthy_responded < self.topology.read_quorum && !zero_parity_corrupt_overwrite {
             lock_client.release(&lease).await;
             return Err(StoreError::ReadQuorumNotMet {
                 healthy: healthy_responded,
@@ -1742,7 +1757,11 @@ impl SimCluster {
             }
         }
 
-        let next_gen = max_seen_gen + 1;
+        let next_gen = if zero_parity_corrupt_overwrite {
+            max_seen_gen.max(lease.fence_token) + 1
+        } else {
+            max_seen_gen + 1
+        };
         let commit_fence = lease.fence_token.max(max_seen_fence + 1);
         let tx_id = self.rng.gen_uuid_v4().to_string();
 

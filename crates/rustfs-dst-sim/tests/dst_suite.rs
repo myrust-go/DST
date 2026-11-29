@@ -15,14 +15,14 @@
 //! Integration test suite proving determinism, seed diversity, oracle
 //! mutation sensitivity, and invariant preservation across all 39 RustFS DST
 //! scenarios (10 core + 20 enterprise + 7 scanner chaos + 2 composite) and
-//! official topologies (`4x4`, `3x2`, `4x2`).
+//! all 5 topologies (`1x1`, `1x4`, `4x4`, `3x2`, `4x2`).
 
 use rustfs_dst_sim::advanced::run_oracle_mutation_self_tests;
 use rustfs_dst_sim::scenarios::{ScenarioKind, run_scenario};
 use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
-fn all_39_scenarios_pass_across_4x4_3x2_and_4x2() {
+fn all_39_scenarios_pass_across_all_5_topologies() {
     assert_eq!(ScenarioKind::ALL.len(), 39);
     assert_eq!(ScenarioKind::CORE.len(), 10);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 20);
@@ -30,6 +30,8 @@ fn all_39_scenarios_pass_across_4x4_3x2_and_4x2() {
     assert_eq!(ScenarioKind::COMPOSITE.len(), 2);
 
     for topo in [
+        TopologyKind::OneByOne,
+        TopologyKind::OneByFour,
         TopologyKind::FourByFour,
         TopologyKind::ThreeByTwo,
         TopologyKind::FourByTwo,
@@ -48,8 +50,20 @@ fn all_39_scenarios_pass_across_4x4_3x2_and_4x2() {
 
 #[test]
 fn turmoil_tcp_scenario_follows_topology_node_count() {
+    let one_by_one = run_scenario(ScenarioKind::TurmoilTcpCluster, TopologyKind::OneByOne, 7);
+    let one_by_four = run_scenario(ScenarioKind::TurmoilTcpCluster, TopologyKind::OneByFour, 7);
     let four = run_scenario(ScenarioKind::TurmoilTcpCluster, TopologyKind::FourByFour, 7);
     let three = run_scenario(ScenarioKind::TurmoilTcpCluster, TopologyKind::ThreeByTwo, 7);
+    assert!(
+        one_by_one.passed,
+        "1x1 turmoil failed: {:?}",
+        one_by_one.violations
+    );
+    assert!(
+        one_by_four.passed,
+        "1x4 turmoil failed: {:?}",
+        one_by_four.violations
+    );
     assert!(four.passed, "4-node turmoil failed: {:?}", four.violations);
     assert!(
         three.passed,
@@ -59,6 +73,10 @@ fn turmoil_tcp_scenario_follows_topology_node_count() {
     assert!(
         !four.probes.is_empty(),
         "turmoil scenario must export CodeProbe coverage metrics"
+    );
+    assert_ne!(
+        one_by_one.trace_sha256, one_by_four.trace_sha256,
+        "1x1 and 1x4 turmoil traces collided"
     );
     assert_ne!(
         four.trace_sha256, three.trace_sha256,
@@ -77,25 +95,48 @@ fn oracle_mutation_self_tests_all_pass() {
 
 #[test]
 fn distinct_seeds_explore_distinct_traces() {
-    for scenario in ScenarioKind::ALL {
-        let a = run_scenario(scenario, TopologyKind::FourByFour, 101);
-        let b = run_scenario(scenario, TopologyKind::FourByFour, 202);
-        assert!(a.passed, "{scenario} seed=101 failed: {:?}", a.violations);
-        assert!(b.passed, "{scenario} seed=202 failed: {:?}", b.violations);
-        assert_ne!(
-            a.trace_sha256, b.trace_sha256,
-            "scenario {scenario} produced identical trace for seed=101 and seed=202 (seed-invariant!)"
-        );
+    for topo in [
+        TopologyKind::OneByOne,
+        TopologyKind::OneByFour,
+        TopologyKind::FourByFour,
+    ] {
+        for scenario in ScenarioKind::ALL {
+            let a = run_scenario(scenario, topo, 101);
+            let b = run_scenario(scenario, topo, 202);
+            assert!(
+                a.passed,
+                "{scenario} on {topo} seed=101 failed: {:?}",
+                a.violations
+            );
+            assert!(
+                b.passed,
+                "{scenario} on {topo} seed=202 failed: {:?}",
+                b.violations
+            );
+            assert_ne!(
+                a.trace_sha256, b.trace_sha256,
+                "scenario {scenario} on {topo} produced identical trace for seed=101 and seed=202 (seed-invariant!)"
+            );
+        }
     }
 }
 
 #[test]
 fn identical_seeds_produce_identical_passing_reports() {
-    for scenario in ScenarioKind::ALL {
-        let a = run_scenario(scenario, TopologyKind::FourByFour, 42_4242);
-        let b = run_scenario(scenario, TopologyKind::FourByFour, 42_4242);
-        assert!(a.passed, "{scenario} failed: {:?}", a.violations);
-        assert_eq!(a, b, "non-determinism detected in scenario {scenario}!");
+    for topo in [
+        TopologyKind::OneByOne,
+        TopologyKind::OneByFour,
+        TopologyKind::FourByFour,
+    ] {
+        for scenario in ScenarioKind::ALL {
+            let a = run_scenario(scenario, topo, 42_4242);
+            let b = run_scenario(scenario, topo, 42_4242);
+            assert!(a.passed, "{scenario} on {topo} failed: {:?}", a.violations);
+            assert_eq!(
+                a, b,
+                "non-determinism detected in scenario {scenario} on {topo}!"
+            );
+        }
     }
 }
 

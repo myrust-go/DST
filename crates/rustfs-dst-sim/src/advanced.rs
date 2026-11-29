@@ -265,15 +265,22 @@ pub async fn run_concurrent_linearizability_scenario(
                 });
             }
 
-            // Concurrent fault nemesis: isolates a node briefly mid-workload, then heals!
+            // Concurrent fault nemesis: isolates a node briefly mid-workload (or pauses the
+            // single node on 1x1/1x4 topologies), then heals!
             let nem_cluster = Arc::clone(&c_drive);
             let nem_nodes = nodes_drive.clone();
             let nem_rng = root_rng.fork("nemesis");
             join_set.spawn(async move {
                 nem_cluster.clock.sleep(Duration::from_millis(40)).await;
                 let victim = &nem_nodes[nem_rng.gen_range_usize(nem_nodes.len())];
-                nem_cluster.network.isolate_node(victim);
-                nem_cluster.clock.sleep(Duration::from_millis(60)).await;
+                if nem_nodes.len() > 1 {
+                    nem_cluster.network.isolate_node(victim);
+                    nem_cluster.clock.sleep(Duration::from_millis(60)).await;
+                } else {
+                    nem_cluster.pause_node(victim);
+                    nem_cluster.clock.sleep(Duration::from_millis(20)).await;
+                    nem_cluster.resume_node(victim);
+                }
                 nem_cluster.heal_infrastructure();
                 nem_cluster.network.set_default_profile(LinkFaultProfile {
                     min_delay_ms: 1,
@@ -467,8 +474,10 @@ pub async fn run_fs_crash_matrix_scenario(
             .expect("v1");
         oracle.record_acked_put(&full, p1.generation, p1.version_id, h1);
 
-        // Arm crash on 2 simultaneous drives (still within parity tolerance for 4x4/3x2/4x2!).
-        cluster.crashes.arm_count(*cp, &full, 2);
+        // Arm simultaneous drive crashes bounded by topology fault tolerance
+        // (2 drives on 4x4/3x2/4x2/1x4; 1 drive on 1x1).
+        let crash_drives = topology.parity_shards.clamp(1, 2);
+        cluster.crashes.arm_count(*cp, &full, crash_drives);
         let v2 = rand_payload(&rng, 512, 1024);
         let h2 = oracle.record_submitted_payload(&full, &v2);
         match cluster
@@ -485,7 +494,7 @@ pub async fn run_fs_crash_matrix_scenario(
         let got = cluster
             .get_object(&nodes[1 % nodes.len()], bucket, &key)
             .await
-            .expect("intact old or new after 2-drive simultaneous crash");
+            .expect("intact old or new after simultaneous crash");
         oracle.check_get_result(&full, &got);
         let _ = cluster.heal_object(&nodes[0], bucket, &key).await;
         ops += 3;
@@ -515,11 +524,21 @@ pub async fn run_fs_crash_matrix_scenario(
         cluster
             .crashes
             .arm(CrashPoint::MultipartAfterCommitBeforeCleanup, &full);
-        let completed = cluster
-            .complete_multipart(&nodes[0], &upload_id)
-            .await
-            .expect("multipart tolerates 1 post-commit crash");
-        oracle.record_acked_put(&full, completed.generation, completed.version_id, h_mp);
+        match cluster.complete_multipart(&nodes[0], &upload_id).await {
+            Ok(completed) => {
+                oracle.record_acked_put(&full, completed.generation, completed.version_id, h_mp);
+            }
+            Err(_) if topology.total_drives == 1 => {
+                // On 1x1 (W=1, m=0), crashing the sole drive rolls back sub-quorum; retrying
+                // complete_multipart after reboot must commit bit-exact cleanly!
+                let retried = cluster
+                    .complete_multipart(&nodes[0], &upload_id)
+                    .await
+                    .expect("1x1 multipart retry after post-commit crash must succeed");
+                oracle.record_acked_put(&full, retried.generation, retried.version_id, h_mp);
+            }
+            Err(e) => panic!("multipart tolerates 1 post-commit crash: {e}"),
+        }
         let got = cluster
             .get_object(&nodes[1 % nodes.len()], bucket, &key)
             .await
@@ -590,24 +609,51 @@ pub async fn run_fs_crash_matrix_scenario(
         let (vn, vd, _) = &slots[0];
         assert!(cluster.inject_object_bitrot(vn, *vd, bucket, &key, &p.version_id));
         assert!(cluster.inject_xl_meta_bitrot(vn, *vd, bucket, &key));
-        cluster
-            .crashes
-            .arm_on_drive(CrashPoint::HealAfterShardWriteBeforeMetaRename, &full, *vd);
-        let _ = cluster.heal_object(&nodes[0], bucket, &key).await;
-        let retried = cluster
-            .heal_object(&nodes[0], bucket, &key)
-            .await
-            .expect("retry heal after crash");
-        probes.always(
-            "fs_crash.heal_retry_succeeds",
-            retried == 1,
-            json!({"retried": retried}),
-        );
-        let got = cluster
-            .get_object(&nodes[1], bucket, &key)
-            .await
-            .expect("get");
-        oracle.check_get_result(&full, &got);
+        if topology.parity_shards == 0 {
+            // 1x1 (zero parity): corrupting the sole drive MUST fail closed on read/heal
+            // rather than returning corrupted bytes; overwrite restores cleanly.
+            let fail_closed = matches!(
+                cluster.get_object(&nodes[0], bucket, &key).await,
+                Err(StoreError::ReadQuorumNotMet { .. })
+            );
+            probes.always(
+                "fs_crash.heal_retry_succeeds",
+                fail_closed,
+                json!({"mode": "single_drive_fail_closed"}),
+            );
+            let h_re = oracle.record_submitted_payload(&full, &body);
+            let p_re = cluster
+                .put_object(&nodes[0], bucket, &key, &body, PutConditions::default())
+                .await
+                .expect("1x1 overwrite after corrupt meta/data restores object");
+            oracle.record_acked_put(&full, p_re.generation, p_re.version_id, h_re);
+            let got = cluster
+                .get_object(&nodes[0], bucket, &key)
+                .await
+                .expect("get after 1x1 overwrite");
+            oracle.check_get_result(&full, &got);
+        } else {
+            cluster.crashes.arm_on_drive(
+                CrashPoint::HealAfterShardWriteBeforeMetaRename,
+                &full,
+                *vd,
+            );
+            let _ = cluster.heal_object(&nodes[0], bucket, &key).await;
+            let retried = cluster
+                .heal_object(&nodes[0], bucket, &key)
+                .await
+                .expect("retry heal after crash");
+            probes.always(
+                "fs_crash.heal_retry_succeeds",
+                retried == 1,
+                json!({"retried": retried}),
+            );
+            let got = cluster
+                .get_object(&nodes[1 % nodes.len()], bucket, &key)
+                .await
+                .expect("get");
+            oracle.check_get_result(&full, &got);
+        }
         probes.reachable("fs_crash.heal_crash_window_survived", json!({"key": full}));
         ops += 3;
     }
@@ -626,84 +672,208 @@ pub async fn run_fs_crash_matrix_scenario(
             .expect("put v1");
         oracle.record_acked_put(&full, p1.generation, p1.version_id.clone(), h1);
 
-        // Inject real OS faults on 2 distinct drives (within parity tolerance):
-        // - Drive 0: fsyncgate (`fsync_error_prob: 1.0`)
-        // - Drive 1: read-only remount (`read_only: true`)
-        let (n0, d0, _) = &slots[0];
-        let (n1, d1, _) = &slots[1];
-        cluster.set_drive_faults(
-            n0,
-            *d0,
-            DiskFaultConfig {
-                fsync_error_prob: 1.0,
-                partial_flush_prob: 0.7,
-                ..Default::default()
-            },
-        );
-        cluster.set_drive_faults(
-            n1,
-            *d1,
-            DiskFaultConfig {
-                read_only: true,
-                ..Default::default()
-            },
-        );
+        let reader = &nodes[1 % nodes.len()];
+        let writer = &nodes[nodes.len() - 1];
 
-        let v2 = rand_payload(&rng, 1024, 2048);
-        let h2 = oracle.record_submitted_payload(&full, &v2);
-        let p2 = cluster
-            .put_object(
-                &nodes[nodes.len() - 1],
-                bucket,
-                &key,
-                &v2,
-                PutConditions::default(),
-            )
-            .await
-            .expect("write quorum must tolerate 1 fsyncgate + 1 EROFS drive");
-        oracle.record_acked_put(&full, p2.generation, p2.version_id.clone(), h2);
+        if slots.len() == 1 {
+            // Single-drive (1x1 SNSD): exercise every OS fault sequentially against the sole
+            // drive and assert fail-closed atomicity (zero partial/corrupt committed state).
+            let (n0, d0, _) = &slots[0];
 
-        // ALICE power-loss crash on node 0 (reordered partial page-cache writeback!), then reboot!
-        cluster.crash_node_alice(&nodes[0]);
-        cluster.restart_node(&nodes[0]);
-        cluster.heal_infrastructure();
+            // 5a. fsyncgate (`fsync_error_prob: 1.0`) + ALICE crash -> write fails, v1 intact!
+            cluster.set_drive_faults(
+                n0,
+                *d0,
+                DiskFaultConfig {
+                    fsync_error_prob: 1.0,
+                    partial_flush_prob: 0.7,
+                    ..Default::default()
+                },
+            );
+            let v_fail = rand_payload(&rng, 1024, 2048);
+            assert!(
+                cluster
+                    .put_object(writer, bucket, &key, &v_fail, PutConditions::default())
+                    .await
+                    .is_err(),
+                "1x1 write must fail closed on fsyncgate"
+            );
+            cluster.crash_node_alice(&nodes[0]);
+            cluster.restart_node(&nodes[0]);
+            cluster.heal_infrastructure();
+            let got_v1 = cluster
+                .get_object(reader, bucket, &key)
+                .await
+                .expect("v1 must survive fsyncgate + ALICE crash on 1x1");
+            oracle.check_get_result(&full, &got_v1);
 
-        // Inject Latent Sector Error (LSE) on Drive 2's shard + phantom lost write on Drive 0 during v3!
-        let (n2, d2, _) = &slots[2];
-        let part_v2_path = format!("{bucket}/{key}/{}/part.1", p2.version_id);
-        assert!(cluster.nodes[n2].disks[*d2].inject_latent_sector_error(&part_v2_path));
-        let got_lse = cluster
-            .get_object(&nodes[1], bucket, &key)
-            .await
-            .expect("read must survive ALICE crash + LSE on 1 shard");
-        oracle.check_get_result(&full, &got_lse);
+            // 5b. Read-only remount (`EROFS`) -> write fails closed, v1 still readable!
+            cluster.set_drive_faults(
+                n0,
+                *d0,
+                DiskFaultConfig {
+                    read_only: true,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                cluster
+                    .put_object(writer, bucket, &key, &v_fail, PutConditions::default())
+                    .await
+                    .is_err(),
+                "1x1 write must fail closed on EROFS"
+            );
+            cluster.heal_infrastructure();
 
-        // Phantom / lost write on Drive 0 during v3, followed by power-loss reboot & heal!
-        cluster.set_drive_faults(
-            n0,
-            *d0,
-            DiskFaultConfig {
-                lost_write_prob: 1.0,
-                ..Default::default()
-            },
-        );
-        let v3 = rand_payload(&rng, 1024, 2048);
-        let h3 = oracle.record_submitted_payload(&full, &v3);
-        let p3 = cluster
-            .put_object(&nodes[1], bucket, &key, &v3, PutConditions::default())
-            .await
-            .expect("v3 succeeds despite 1 lost-write drive");
-        oracle.record_acked_put(&full, p3.generation, p3.version_id, h3);
-        cluster.crash_node(n0);
-        cluster.restart_node(n0);
-        cluster.heal_infrastructure();
+            // 5c. Latent Sector Error (LSE) -> read fails closed, clean v2 overwrite restores!
+            let part_v1_path = format!("{bucket}/{key}/{}/part.1", p1.version_id);
+            assert!(cluster.nodes[n0].disks[*d0].inject_latent_sector_error(&part_v1_path));
+            assert!(
+                matches!(
+                    cluster.get_object(reader, bucket, &key).await,
+                    Err(StoreError::ReadQuorumNotMet { .. })
+                ),
+                "1x1 LSE must fail closed instead of returning silent corruption"
+            );
+            let v2 = rand_payload(&rng, 1024, 2048);
+            let h2 = oracle.record_submitted_payload(&full, &v2);
+            let p2 = cluster
+                .put_object(writer, bucket, &key, &v2, PutConditions::default())
+                .await
+                .expect("1x1 overwrite v2 restores after LSE");
+            oracle.record_acked_put(&full, p2.generation, p2.version_id, h2);
 
-        let got_v3 = cluster
-            .get_object(&nodes[0], bucket, &key)
-            .await
-            .expect("v3 survives phantom lost write on 1 drive");
-        oracle.check_get_result(&full, &got_v3);
-        let _ = cluster.heal_object(&nodes[0], bucket, &key).await;
+            // 5d. Phantom lost write on v3 -> power-loss reboot leaves prior durable v2 intact!
+            cluster.set_drive_faults(
+                n0,
+                *d0,
+                DiskFaultConfig {
+                    lost_write_prob: 1.0,
+                    ..Default::default()
+                },
+            );
+            let v3 = rand_payload(&rng, 1024, 2048);
+            let h3 = oracle.record_submitted_payload(&full, &v3);
+            let _ = cluster
+                .put_object(writer, bucket, &key, &v3, PutConditions::default())
+                .await;
+            cluster.crash_node(n0);
+            cluster.restart_node(n0);
+            cluster.heal_infrastructure();
+            // After reboot on zero-parity 1x1 under lying firmware (`lost_write_prob = 1.0`),
+            // read MUST either return bit-exact prior v2 OR fail closed (`ReadQuorumNotMet`) —
+            // NEVER silently return corrupt/torn bytes! Clean overwrite of v3 restores convergence.
+            match cluster.get_object(reader, bucket, &key).await {
+                Ok(got_post_lost) => oracle.check_get_result(&full, &got_post_lost),
+                Err(StoreError::ReadQuorumNotMet { .. }) => {}
+                Err(e) => oracle.record_violation("snsd_phantom_lost_write", &full, e.to_string()),
+            }
+            let p3 = cluster
+                .put_object(writer, bucket, &key, &v3, PutConditions::default())
+                .await
+                .expect("1x1 clean commit of v3 after recovery");
+            oracle.record_acked_put(&full, p3.generation, p3.version_id, h3);
+        } else {
+            // Multi-drive erasure topologies (`1x4`, `3x2`, `4x2`, `4x4`):
+            // Write fault budget = `total_drives - write_quorum` (1 on 1x4, 2 on 3x2, 3 on 4x2, 4 on 4x4).
+            let write_fault_budget = topology.total_drives.saturating_sub(topology.write_quorum);
+            let (n0, d0, _) = &slots[0];
+            let (n1, d1, _) = &slots[1];
+            let (n2, d2, _) = &slots[2];
+
+            cluster.set_drive_faults(
+                n0,
+                *d0,
+                DiskFaultConfig {
+                    fsync_error_prob: 1.0,
+                    partial_flush_prob: 0.7,
+                    ..Default::default()
+                },
+            );
+            if write_fault_budget >= 2 {
+                cluster.set_drive_faults(
+                    n1,
+                    *d1,
+                    DiskFaultConfig {
+                        read_only: true,
+                        ..Default::default()
+                    },
+                );
+            }
+
+            let v2 = rand_payload(&rng, 1024, 2048);
+            let h2 = oracle.record_submitted_payload(&full, &v2);
+            let p2 = cluster
+                .put_object(writer, bucket, &key, &v2, PutConditions::default())
+                .await
+                .expect("write quorum must tolerate fsyncgate (+ EROFS when budget >= 2)");
+            oracle.record_acked_put(&full, p2.generation, p2.version_id.clone(), h2);
+
+            // ALICE power-loss crash on node 0 (reordered partial page-cache writeback!), then reboot!
+            cluster.crash_node_alice(&nodes[0]);
+            cluster.restart_node(&nodes[0]);
+            cluster.heal_infrastructure();
+
+            // When write_fault_budget == 1 (e.g. 1x4 with W=3, N=4), exercise EROFS separately
+            // so EROFS is still strictly verified within 1-drive write fault budget!
+            let active_v = if write_fault_budget < 2 {
+                cluster.set_drive_faults(
+                    n1,
+                    *d1,
+                    DiskFaultConfig {
+                        read_only: true,
+                        ..Default::default()
+                    },
+                );
+                let v2b = rand_payload(&rng, 1024, 2048);
+                let h2b = oracle.record_submitted_payload(&full, &v2b);
+                let p2b = cluster
+                    .put_object(writer, bucket, &key, &v2b, PutConditions::default())
+                    .await
+                    .expect("write quorum must tolerate 1 EROFS drive");
+                oracle.record_acked_put(&full, p2b.generation, p2b.version_id.clone(), h2b);
+                cluster.heal_infrastructure();
+                p2b.version_id
+            } else {
+                p2.version_id.clone()
+            };
+
+            // Inject Latent Sector Error (LSE) on Drive 2's shard + verify RS read survives!
+            let part_path = format!("{bucket}/{key}/{active_v}/part.1");
+            assert!(cluster.nodes[n2].disks[*d2].inject_latent_sector_error(&part_path));
+            let got_lse = cluster
+                .get_object(reader, bucket, &key)
+                .await
+                .expect("read must survive ALICE crash + LSE on 1 shard");
+            oracle.check_get_result(&full, &got_lse);
+
+            // Phantom / lost write on Drive 0 during v3, followed by power-loss reboot & heal!
+            cluster.set_drive_faults(
+                n0,
+                *d0,
+                DiskFaultConfig {
+                    lost_write_prob: 1.0,
+                    ..Default::default()
+                },
+            );
+            let v3 = rand_payload(&rng, 1024, 2048);
+            let h3 = oracle.record_submitted_payload(&full, &v3);
+            let p3 = cluster
+                .put_object(reader, bucket, &key, &v3, PutConditions::default())
+                .await
+                .expect("v3 succeeds despite 1 lost-write drive");
+            oracle.record_acked_put(&full, p3.generation, p3.version_id, h3);
+            cluster.crash_node(n0);
+            cluster.restart_node(n0);
+            cluster.heal_infrastructure();
+
+            let got_v3 = cluster
+                .get_object(&nodes[0], bucket, &key)
+                .await
+                .expect("v3 survives phantom lost write on 1 drive");
+            oracle.check_get_result(&full, &got_v3);
+            let _ = cluster.heal_object(&nodes[0], bucket, &key).await;
+        }
 
         probes.reachable("fs_crash.alice_reordered_writeback_survived", json!({}));
         probes.reachable(
@@ -772,7 +942,7 @@ pub async fn run_gray_failure_fencing_scenario(
         .expect("PUT must succeed despite 1 fail-slow drive");
     oracle.record_acked_put(&full, p1.generation, p1.version_id.clone(), h1);
     let got1 = cluster
-        .get_object(&nodes[1], bucket, key)
+        .get_object(&nodes[1 % nodes.len()], bucket, key)
         .await
         .expect("GET under fail-slow drive");
     oracle.check_get_result(&full, &got1);
@@ -784,11 +954,14 @@ pub async fn run_gray_failure_fencing_scenario(
     ops += 2;
 
     // 2. Monotonic clock drift (-20% slow holder vs +20% fast peers) + STW Pause -> Zombie Write!
+    let peer_node = &nodes[1 % nodes.len()];
     let c0 = cluster.lock_client(&nodes[0]);
-    let c1 = cluster.lock_client(&nodes[1]);
-    cluster.clock.set_node_drift_ppm(&nodes[0], -200_000);
-    for peer in &nodes[1..] {
-        cluster.clock.set_node_drift_ppm(peer, 200_000);
+    let c1 = cluster.lock_client(peer_node);
+    if nodes.len() > 1 {
+        cluster.clock.set_node_drift_ppm(&nodes[0], -200_000);
+        for peer in &nodes[1..] {
+            cluster.clock.set_node_drift_ppm(peer, 200_000);
+        }
     }
     let stale_lease = c0
         .acquire(&full, "zombie-holder", 5_000, false)
@@ -796,17 +969,23 @@ pub async fn run_gray_failure_fencing_scenario(
         .expect("n1 acquires initial lease");
     oracle.check_lock_acquired(&full, "zombie-holder", stale_lease.fence_token);
 
-    // Pause n1 (SIGSTOP / STW GC) while global time advances 4.5s:
-    // n1's slow clock thinks only 3.6s elapsed (< 5s lease!), while fast peers saw 5.4s (> 5s -> expired!).
+    // Pause n1 (SIGSTOP / STW GC) while global time advances past lease expiry.
+    // On multi-node: n1's slow clock thinks only 3.6s elapsed (< 5s), while fast peers saw 5.4s (> 5s -> expired!).
+    // On single-node (1x1/1x4): pause n1 across a 5.5s expiry window, then resume so fresh writer takes over.
     cluster.pause_node(&nodes[0]);
-    cluster.clock.advance(Duration::from_millis(4_500));
+    if nodes.len() > 1 {
+        cluster.clock.advance(Duration::from_millis(4_500));
+    } else {
+        cluster.clock.advance(Duration::from_millis(5_500));
+        cluster.resume_node(&nodes[0]);
+    }
 
-    // Peer n2 legitimately acquires quorum lock with strictly higher fence token and commits v2!
+    // Healthy writer legitimately acquires quorum lock with strictly higher fence token and commits v2!
     oracle.record_lock_released(&full, "zombie-holder");
     let fresh_lease = c1
         .acquire(&full, "healthy-writer", 5_000, false)
         .await
-        .expect("fast peers expired stale lease and granted fresh lock");
+        .expect("peers expired stale lease and granted fresh lock");
     oracle.check_lock_acquired(&full, "healthy-writer", fresh_lease.fence_token);
     c1.release(&fresh_lease).await;
     oracle.record_lock_released(&full, "healthy-writer");
@@ -814,9 +993,9 @@ pub async fn run_gray_failure_fencing_scenario(
     let v2 = rand_payload(&rng, 512, 1024);
     let h2 = oracle.record_submitted_payload(&full, &v2);
     let p2 = cluster
-        .put_object(&nodes[1], bucket, key, &v2, PutConditions::default())
+        .put_object(peer_node, bucket, key, &v2, PutConditions::default())
         .await
-        .expect("v2 commits on surviving majority while n1 is paused");
+        .expect("v2 commits on surviving majority while stale holder is fenced");
     oracle.record_acked_put(&full, p2.generation, p2.version_id.clone(), h2);
 
     // n1 wakes up from STW pause still believing it holds `stale_lease` and fires a ZOMBIE WRITE!
@@ -892,29 +1071,49 @@ pub async fn run_gray_failure_fencing_scenario(
     // 4. Non-Transitive Bridge Partition (`left <-> bridge <-> right`, `left <-X-> right`):
     //    `bridge` can reach all nodes (commits v3 cleanly), while isolated `left` cannot reach
     //    `right` and must never violate quorum or observe stale state!
-    let left = vec![nodes[0].clone()];
-    let bridge = vec![nodes[1].clone()];
-    let right = nodes[2..].to_vec();
-    cluster.network.partition_bridge(&left, &bridge, &right);
+    if nodes.len() >= 3 {
+        let left = vec![nodes[0].clone()];
+        let bridge = vec![nodes[1].clone()];
+        let right = nodes[2..].to_vec();
+        cluster.network.partition_bridge(&left, &bridge, &right);
 
-    let v3 = rand_payload(&rng, 512, 1024);
-    let h3 = oracle.record_submitted_payload(&full, &v3);
-    let p3 = cluster
-        .put_object(&bridge[0], bucket, key, &v3, PutConditions::default())
-        .await
-        .expect("bridge node sees all nodes and commits v3");
-    oracle.record_acked_put(&full, p3.generation, p3.version_id, h3);
+        let v3 = rand_payload(&rng, 512, 1024);
+        let h3 = oracle.record_submitted_payload(&full, &v3);
+        let p3 = cluster
+            .put_object(&bridge[0], bucket, key, &v3, PutConditions::default())
+            .await
+            .expect("bridge node sees all nodes and commits v3");
+        oracle.record_acked_put(&full, p3.generation, p3.version_id, h3);
 
-    // `left` node cannot talk to `right` -> either fails closed (ReadQuorumNotMet) or returns exact v3!
-    match cluster.get_object(&left[0], bucket, key).await {
-        Ok(got) => oracle.check_get_result(&full, &got),
-        Err(StoreError::ReadQuorumNotMet { .. }) => {}
-        Err(e) => oracle.record_violation("bridge_partition_read", &full, e.to_string()),
+        // `left` node cannot talk to `right` -> either fails closed (ReadQuorumNotMet) or returns exact v3!
+        match cluster.get_object(&left[0], bucket, key).await {
+            Ok(got) => oracle.check_get_result(&full, &got),
+            Err(StoreError::ReadQuorumNotMet { .. }) => {}
+            Err(e) => oracle.record_violation("bridge_partition_read", &full, e.to_string()),
+        }
+        probes.reachable(
+            "gray_failure.bridge_partition_quorum_safe",
+            json!({"left": left, "bridge": bridge, "right": right}),
+        );
+    } else {
+        // Single-node topology (1x1 / 1x4): verify local commit & read consistency cleanly.
+        let v3 = rand_payload(&rng, 512, 1024);
+        let h3 = oracle.record_submitted_payload(&full, &v3);
+        let p3 = cluster
+            .put_object(&nodes[0], bucket, key, &v3, PutConditions::default())
+            .await
+            .expect("single-node v3 commit");
+        oracle.record_acked_put(&full, p3.generation, p3.version_id, h3);
+        let got = cluster
+            .get_object(&nodes[0], bucket, key)
+            .await
+            .expect("single-node v3 read");
+        oracle.check_get_result(&full, &got);
+        probes.reachable(
+            "gray_failure.bridge_partition_quorum_safe",
+            json!({"mode": "single_node_local"}),
+        );
     }
-    probes.reachable(
-        "gray_failure.bridge_partition_quorum_safe",
-        json!({"left": left, "bridge": bridge, "right": right}),
-    );
 
     cluster.heal_infrastructure();
     let _ = cluster.heal_object(&nodes[0], bucket, key).await;
@@ -996,8 +1195,9 @@ pub async fn run_s3_versioning_consistency_scenario(
     ops += 4;
 
     // Current GET must return NotFound due to top delete marker.
+    let peer = &nodes[1 % nodes.len()];
     let current_hidden = matches!(
-        cluster.get_object(&nodes[1], bucket, key).await,
+        cluster.get_object(peer, bucket, key).await,
         Err(StoreError::NotFound(_))
     );
     probes.always(
@@ -1007,28 +1207,50 @@ pub async fn run_s3_versioning_consistency_scenario(
     );
 
     // Inject silent bitrot on `parity_shards` drives of HISTORICAL version v1!
-    let mut pool: Vec<usize> = (0..slots.len()).collect();
-    for _ in 0..topology.parity_shards {
-        let pick = rng.gen_range_usize(pool.len());
-        let idx = pool.swap_remove(pick);
-        let (ref nid, didx, _) = slots[idx];
+    let hist_exact = if topology.parity_shards == 0 {
+        // 1x1 (zero parity): corrupting v1 on the sole drive MUST fail closed on v1 reads
+        // while leaving sibling versions v2 and v3 bit-exact!
+        let (ref nid, didx, _) = slots[0];
         assert!(cluster.inject_object_bitrot(nid, didx, bucket, key, &v1.version_id));
-    }
+        let v1_fail_closed = matches!(
+            cluster
+                .get_object_version(&nodes[0], bucket, key, &v1.version_id)
+                .await,
+            Err(StoreError::ReadQuorumNotMet { .. })
+        );
+        let got_v2 = cluster
+            .get_object_version(peer, bucket, key, &v2.version_id)
+            .await
+            .expect("historical v2 readable");
+        let got_v3 = cluster
+            .get_object_version(&nodes[2 % nodes.len()], bucket, key, &v3.version_id)
+            .await
+            .expect("historical v3 readable");
+        v1_fail_closed && got_v2.payload == b2 && got_v3.payload == b3
+    } else {
+        let mut pool: Vec<usize> = (0..slots.len()).collect();
+        for _ in 0..topology.parity_shards {
+            let pick = rng.gen_range_usize(pool.len());
+            let idx = pool.swap_remove(pick);
+            let (ref nid, didx, _) = slots[idx];
+            assert!(cluster.inject_object_bitrot(nid, didx, bucket, key, &v1.version_id));
+        }
 
-    // Historical v1 MUST still reconstruct bit-exact via Reed-Solomon despite max-parity bitrot!
-    let got_v1 = cluster
-        .get_object_version(&nodes[0], bucket, key, &v1.version_id)
-        .await
-        .expect("historical v1 reconstructs bit-exact under parity bitrot");
-    let got_v2 = cluster
-        .get_object_version(&nodes[1], bucket, key, &v2.version_id)
-        .await
-        .expect("historical v2 readable");
-    let got_v3 = cluster
-        .get_object_version(&nodes[2 % nodes.len()], bucket, key, &v3.version_id)
-        .await
-        .expect("historical v3 readable");
-    let hist_exact = got_v1.payload == b1 && got_v2.payload == b2 && got_v3.payload == b3;
+        // Historical v1 MUST still reconstruct bit-exact via Reed-Solomon despite max-parity bitrot!
+        let got_v1 = cluster
+            .get_object_version(&nodes[0], bucket, key, &v1.version_id)
+            .await
+            .expect("historical v1 reconstructs bit-exact under parity bitrot");
+        let got_v2 = cluster
+            .get_object_version(peer, bucket, key, &v2.version_id)
+            .await
+            .expect("historical v2 readable");
+        let got_v3 = cluster
+            .get_object_version(&nodes[2 % nodes.len()], bucket, key, &v3.version_id)
+            .await
+            .expect("historical v3 readable");
+        got_v1.payload == b1 && got_v2.payload == b2 && got_v3.payload == b3
+    };
     probes.always(
         "invariant.versioned_historical_reads_bit_exact",
         hist_exact,
@@ -1043,7 +1265,7 @@ pub async fn run_s3_versioning_consistency_scenario(
     }
     probes.reachable(
         "versioning.historical_version_bitrot_reconstructed",
-        json!({"corrupted_shards": topology.parity_shards}),
+        json!({"corrupted_shards": topology.parity_shards, "zero_parity_fail_closed": topology.parity_shards == 0}),
     );
     ops += 3;
 
@@ -1057,7 +1279,7 @@ pub async fn run_s3_versioning_consistency_scenario(
         .await
         .expect("delete delete-marker");
     let resurrected = cluster
-        .get_object(&nodes[1], bucket, key)
+        .get_object(peer, bucket, key)
         .await
         .expect("v3 resurrected as current after deleting delete marker");
     let resurr_ok = resurrected.version_id == v3.version_id && resurrected.payload == b3;
@@ -1090,7 +1312,7 @@ pub async fn run_s3_versioning_consistency_scenario(
         Err(StoreError::NotFound(_))
     );
     let versions = cluster
-        .list_object_versions(&nodes[1], bucket, key)
+        .list_object_versions(peer, bucket, key)
         .await
         .expect("list versions");
     let list_exact = versions.len() == 2

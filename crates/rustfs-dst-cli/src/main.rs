@@ -45,7 +45,7 @@ enum Command {
         /// Scenario slug or "all" to run every scenario.
         #[arg(long, default_value = "all")]
         scenario: String,
-        /// RustFS cluster topology: 4x4, 3x2, or 4x2.
+        /// RustFS cluster topology: 1x1 (SNSD), 1x4 (SNMD), 4x4, 3x2, or 4x2.
         #[arg(long, default_value = "4x4")]
         topology: TopologyKind,
         /// Starting seed (inclusive).
