@@ -103,6 +103,12 @@ fn parse_scenarios(raw: &str) -> Result<Vec<ScenarioKind>, String> {
             ScenarioKind::RebalanceConsistencySafety,
             ScenarioKind::ExpansionDecommissionAllFeatures,
             ScenarioKind::ExpansionRebalanceAllFeatures,
+            ScenarioKind::PoolHotReloadExpansion,
+            ScenarioKind::PoolHotReloadDecommission,
+        ]),
+        "hot-reload" => Ok(vec![
+            ScenarioKind::PoolHotReloadExpansion,
+            ScenarioKind::PoolHotReloadDecommission,
         ]),
         "security" => Ok(vec![
             ScenarioKind::OidcStsAuth,

@@ -31,7 +31,8 @@ use crate::oracle::{ConsistencyOracle, InvariantViolation};
 use crate::pools::{
     run_decommission_consistency_safety_scenario, run_expansion_decommission_all_features_scenario,
     run_expansion_rebalance_all_features_scenario, run_pool_decommission_scenario,
-    run_pool_expansion_scenario, run_pool_rebalance_scenario,
+    run_pool_expansion_scenario, run_pool_hot_reload_decommission_scenario,
+    run_pool_hot_reload_expansion_scenario, run_pool_rebalance_scenario,
     run_rebalance_consistency_safety_scenario,
 };
 use crate::replication::{run_bucket_replication_scenario, run_site_replication_scenario};
@@ -59,7 +60,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
-/// All supported deterministic simulation scenarios (7 core + 19 enterprise + 7 scanner = 33).
+/// All supported deterministic simulation scenarios (7 core + 19 enterprise + 7 scanner + 4 composite = 37).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScenarioKind {
     // --- Core Storage & Consensus Scenarios (7) ---
@@ -134,11 +135,15 @@ pub enum ScenarioKind {
     /// [S7] Bounded scanner cache memory, dynamic concurrency recovery, transient drive fault recovery, >64 part probe, and pool/migration pause-backlog fencing (#8456, #8477, #9469, #7967, #8667, #7968, #8564).
     ScannerPacingMemoryPoolFence,
 
-    // --- Multi-Pool Expansion + Concurrent All-Features Scenarios (2) ---
+    // --- Multi-Pool Expansion + Concurrent All-Features & Zero-Downtime Hot-Reload Scenarios (4) ---
     /// [C1] Live 3x2/4x4 multi-pool expansion followed by Pool Decommission under concurrent S3 CRUD, Multipart, CAS, WORM, ILM, Quota, and Bitrot healing.
     ExpansionDecommissionAllFeatures,
     /// [C2] Live 3x2/4x4 multi-pool expansion followed by Pool Rebalance under concurrent S3 CRUD, Multipart, CAS, WORM, ILM, Quota, and Bitrot healing.
     ExpansionRebalanceAllFeatures,
+    /// [C3] 4-phase Nginx-style zero-downtime live pool expansion (maintenance mode, config/preflight guards, 2PC joining-peer barrier, unchanged PIDs across 3x2 1->4 pools and 4x4 1->3 pools).
+    PoolHotReloadExpansion,
+    /// [C4] 4-phase zero-downtime pool decommission removal (decommission maintenance mode, undrained/self-removal/unresolved/write-gate guards, live drain + bitrot/WORM safety, Pool 0 physical retirement with unchanged surviving PIDs).
+    PoolHotReloadDecommission,
 }
 
 impl ScenarioKind {
@@ -184,12 +189,14 @@ impl ScenarioKind {
         ScenarioKind::ScannerPacingMemoryPoolFence,
     ];
 
-    pub const COMPOSITE: [ScenarioKind; 2] = [
+    pub const COMPOSITE: [ScenarioKind; 4] = [
         ScenarioKind::ExpansionDecommissionAllFeatures,
         ScenarioKind::ExpansionRebalanceAllFeatures,
+        ScenarioKind::PoolHotReloadExpansion,
+        ScenarioKind::PoolHotReloadDecommission,
     ];
 
-    pub const ALL: [ScenarioKind; 35] = [
+    pub const ALL: [ScenarioKind; 37] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -225,6 +232,8 @@ impl ScenarioKind {
         ScenarioKind::ScannerPacingMemoryPoolFence,
         ScenarioKind::ExpansionDecommissionAllFeatures,
         ScenarioKind::ExpansionRebalanceAllFeatures,
+        ScenarioKind::PoolHotReloadExpansion,
+        ScenarioKind::PoolHotReloadDecommission,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -264,6 +273,8 @@ impl ScenarioKind {
             Self::ScannerPacingMemoryPoolFence => "scanner-pacing-memory-and-pool-fence",
             Self::ExpansionDecommissionAllFeatures => "expansion-decommission-all-features",
             Self::ExpansionRebalanceAllFeatures => "expansion-rebalance-all-features",
+            Self::PoolHotReloadExpansion => "pool-hot-reload-expansion",
+            Self::PoolHotReloadDecommission => "pool-hot-reload-decommission",
         }
     }
 
@@ -373,6 +384,12 @@ impl ScenarioKind {
             }
             Self::ExpansionRebalanceAllFeatures => {
                 "[C2] Live 3x2/4x4 multi-pool expansion + Pool Rebalance under concurrent S3 CRUD, Multipart, CAS, WORM, ILM, Quota, and Bitrot RS-healing"
+            }
+            Self::PoolHotReloadExpansion => {
+                "[C3] Zero-downtime 4-phase live pool expansion with maintenance mode, config/preflight guards, 2PC joining-peer barrier, and preserved PIDs"
+            }
+            Self::PoolHotReloadDecommission => {
+                "[C4] Zero-downtime 4-phase live pool decommission removal with maintenance guards, drain safety, physical Pool 0 retirement, and preserved surviving PIDs"
             }
         }
     }
@@ -764,6 +781,26 @@ async fn run_scenario_async(
         }
         ScenarioKind::ExpansionRebalanceAllFeatures => {
             ops = run_expansion_rebalance_all_features_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::PoolHotReloadExpansion => {
+            ops = run_pool_hot_reload_expansion_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::PoolHotReloadDecommission => {
+            ops = run_pool_hot_reload_decommission_scenario(
                 topology,
                 seed,
                 cluster.probes.clone(),
