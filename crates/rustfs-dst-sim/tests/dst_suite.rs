@@ -13,19 +13,19 @@
 // limitations under the License.
 
 //! Integration test suite proving determinism and invariant preservation across
-//! all 33 RustFS DST scenarios (7 core + 19 enterprise + 7 scanner chaos) and
-//! official topologies (`4x4`, `3x2`, `4x2`).
+//! all 37 RustFS DST scenarios (7 core + 19 enterprise + 7 scanner chaos + 4 composite/hot-reload)
+//! and official topologies (`4x4`, `3x2`, `4x2`).
 
 use rustfs_dst_sim::scenarios::{ScenarioKind, run_scenario};
 use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
-fn all_35_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 35);
+fn all_37_scenarios_pass_across_4x4_3x2_and_4x2() {
+    assert_eq!(ScenarioKind::ALL.len(), 37);
     assert_eq!(ScenarioKind::CORE.len(), 7);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
     assert_eq!(ScenarioKind::SCANNER.len(), 7);
-    assert_eq!(ScenarioKind::COMPOSITE.len(), 2);
+    assert_eq!(ScenarioKind::COMPOSITE.len(), 4);
 
     for topo in [
         TopologyKind::FourByFour,
