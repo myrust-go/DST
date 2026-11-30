@@ -2190,6 +2190,7 @@ impl SimCluster {
                     next_gen,
                     out_ver,
                     out_sha,
+                    MrfReason::DegradedDelete,
                     true,
                     req_payloads,
                     &lock_client,
@@ -2272,6 +2273,11 @@ impl SimCluster {
             next_gen,
             version_id,
             payload_sha256,
+            if is_delete_marker {
+                MrfReason::DegradedDelete
+            } else {
+                MrfReason::DegradedWrite
+            },
             false,
             req_payloads,
             &lock_client,
@@ -2291,6 +2297,7 @@ impl SimCluster {
         next_gen: u64,
         version_id: String,
         payload_sha256: String,
+        degraded_reason: MrfReason,
         preserve_version_data: bool,
         req_payloads: Vec<(String, usize, Vec<u8>)>,
         lock_client: &QuorumLockClient,
@@ -2417,11 +2424,7 @@ impl SimCluster {
                         key: key.to_string(),
                         version_id: version_id.clone(),
                         generation: next_gen,
-                        reason: if is_delete_marker {
-                            MrfReason::DegradedDelete
-                        } else {
-                            MrfReason::DegradedWrite
-                        },
+                        reason: degraded_reason,
                         enqueued_ns: self.clock.now_instant().0,
                     });
             }

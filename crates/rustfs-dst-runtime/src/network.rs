@@ -125,7 +125,7 @@ struct SimNetworkInner {
     links: BTreeMap<(NodeId, NodeId), LinkFaultProfile>,
     default_profile: LinkFaultProfile,
     /// Optional per-link bandwidth cap in bytes/sec (virtual transmission delay).
-    link_bandwidth_bps: HashMap<(NodeId, NodeId), u64>,
+    link_bandwidth_bps: BTreeMap<(NodeId, NodeId), u64>,
     /// Cumulative RPC payload bytes sent grouped by RPC method name.
     bytes_by_method: BTreeMap<String, u64>,
     trace: Vec<NetworkTraceEvent>,
@@ -160,7 +160,7 @@ impl SimNetwork {
                 paused_nodes: BTreeSet::new(),
                 links: BTreeMap::new(),
                 default_profile: LinkFaultProfile::default(),
-                link_bandwidth_bps: HashMap::new(),
+                link_bandwidth_bps: BTreeMap::new(),
                 bytes_by_method: BTreeMap::new(),
                 trace: Vec::new(),
                 seq: 0,
