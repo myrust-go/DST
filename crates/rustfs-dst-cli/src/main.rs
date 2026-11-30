@@ -76,6 +76,13 @@ enum Command {
     ListScenarios,
 }
 
+fn coverage_applies(id: &str, scenarios: &[ScenarioKind]) -> bool {
+    ScenarioKind::STORAGE_COVERAGE
+        .iter()
+        .find(|(_, probe_id, _)| *probe_id == id)
+        .is_none_or(|(owner, _, _)| scenarios.contains(owner))
+}
+
 fn parse_scenario_token(token: &str) -> Result<Vec<ScenarioKind>, String> {
     match token.trim().to_ascii_lowercase().as_str() {
         "all" => Ok(ScenarioKind::ALL.to_vec()),
@@ -314,7 +321,11 @@ fn main() -> ExitCode {
             }
 
             let unhit = if seeds >= 5 {
-                aggregate_probes.unhit_must_hit()
+                aggregate_probes
+                    .unhit_must_hit()
+                    .into_iter()
+                    .filter(|probe| coverage_applies(&probe.id, &scenarios))
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -392,6 +403,21 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_campaign_gates_its_own_storage_coverage() {
+        let fence = "ecstore.stale_fence_rejected";
+        assert!(!coverage_applies(fence, &[ScenarioKind::SiteReplication]));
+        assert!(coverage_applies(
+            fence,
+            &[ScenarioKind::DistributedLockSkew]
+        ));
+        assert!(coverage_applies(fence, &ScenarioKind::ALL));
+        assert!(coverage_applies(
+            "other.sometimes",
+            &[ScenarioKind::SiteReplication]
+        ));
+    }
 
     #[test]
     fn rejects_empty_or_overflowing_campaigns_and_accepts_the_final_seed() {

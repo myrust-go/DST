@@ -34,7 +34,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use rustfs_dst_faults::buggify::Buggify;
 use rustfs_dst_faults::crash::{CrashPoint, CrashRegistry};
-use rustfs_dst_faults::probe::{AssertionKind, ProbeRegistry};
+use rustfs_dst_faults::probe::ProbeRegistry;
 use rustfs_dst_runtime::SimNodeEnv;
 use rustfs_dst_runtime::clock::{Clock, SimClock};
 use rustfs_dst_runtime::disk::{
@@ -1091,22 +1091,6 @@ impl SimCluster {
         let crashes = CrashRegistry::new();
         let buggify = Buggify::seeded(seed, config.buggify_prob);
         let probes = ProbeRegistry::new();
-
-        // Pre-register key must-hit coverage probes upfront so `unhit_must_hit()`
-        // is genuinely live and non-vacuous across simulation campaigns.
-        probes.register_must_hit(
-            "ecstore.bitrot_transparently_reconstructed",
-            AssertionKind::Sometimes,
-        );
-        probes.register_must_hit(
-            "ecstore.degraded_quorum_put_succeeded",
-            AssertionKind::Sometimes,
-        );
-        probes.register_must_hit("ecstore.quorum_rejection", AssertionKind::Sometimes);
-        probes.register_must_hit("ecstore.buggify_fired", AssertionKind::Sometimes);
-        probes.register_must_hit("ecstore.write_quorum_rollback", AssertionKind::Reachable);
-        probes.register_must_hit("ecstore.stale_fence_rejected", AssertionKind::Reachable);
-        probes.register_must_hit("ecstore.heal_repaired_shards", AssertionKind::Reachable);
 
         let mut nodes = BTreeMap::new();
         let mut lock_services = BTreeMap::new();

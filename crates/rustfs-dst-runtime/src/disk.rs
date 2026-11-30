@@ -363,7 +363,7 @@ pub enum CrashSemantics {
     /// directory entries deterministically (via [`SimRng`]) persist an
     /// out-of-order subset of dirty 4 KiB blocks, 512-byte sector-torn
     /// prefixes, zero-filled delayed-allocation extents, or zero-length
-    /// metadata-only inodes.
+    /// metadata-only inodes. A completed background writeback can also survive intact.
     DirtySubsetAndSectorTear,
 }
 
@@ -794,7 +794,7 @@ fn reconstruct_alice_dirty_file(durable: Option<&Bytes>, volatile: &Bytes, rng: 
         };
     }
 
-    match rng.gen_range_usize(4) {
+    match rng.gen_range_usize(5) {
         // Mode 0: Metadata-only zero-length inode (or prior durable revert on O_TRUNC overwrite).
         0 => match durable {
             Some(old) if rng.gen_bool(0.5) => old.clone(),
@@ -847,6 +847,9 @@ fn reconstruct_alice_dirty_file(durable: Option<&Bytes>, volatile: &Bytes, rng: 
             }
             Bytes::from(out)
         }
+
+        // The complete dirty file can reach disk before an explicit fsync.
+        4 => volatile.clone(),
 
         // Mode 3: 512-byte (`ALICE_SECTOR_SIZE`) hardware sector tear inside a
         // 4 KiB block during power loss mid-program.
@@ -2111,6 +2114,7 @@ mod tests {
         }
         let payload = Bytes::from(raw);
 
+        let mut saw_intact = false;
         let mut saw_zero_len = false;
         let mut saw_all_zero_extent = false;
         let mut saw_block_subset = false;
@@ -2134,12 +2138,9 @@ mod tests {
             disk.crash_and_reboot_alice();
 
             let post = disk.read_file("bucket/obj/part.1").await.unwrap();
-            assert_ne!(
-                post, payload,
-                "seed={seed}: un-fsynced file renamed into fsynced dir must NEVER survive intact under ALICE crash"
-            );
-
-            if post.is_empty() {
+            if post == payload {
+                saw_intact = true;
+            } else if post.is_empty() {
                 saw_zero_len = true;
             } else {
                 assert_eq!(post.len(), payload.len());
@@ -2176,6 +2177,7 @@ mod tests {
             }
         }
 
+        assert!(saw_intact, "background writeback must be able to finish");
         assert!(
             saw_zero_len,
             "ALICE mode must exercise 0-byte metadata-only inodes"

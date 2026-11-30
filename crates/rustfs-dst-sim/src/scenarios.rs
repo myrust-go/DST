@@ -61,7 +61,7 @@ use crate::security_obs::{
 use crate::topology::{TopologyKind, TopologySpec};
 use crate::turmoil_cluster::run_turmoil_tcp_quorum_sim;
 use rustfs_dst_faults::crash::CrashPoint;
-use rustfs_dst_faults::probe::ProbeStats;
+use rustfs_dst_faults::probe::{AssertionKind, ProbeStats};
 use rustfs_dst_faults::scheduler::{FaultAction, SwizzleClogScheduler};
 use rustfs_dst_runtime::disk::CrashSemantics;
 use rustfs_dst_runtime::network::LinkFaultProfile;
@@ -185,6 +185,46 @@ pub enum ScenarioKind {
 }
 
 impl ScenarioKind {
+    /// Each listed storage branch is required by the workload that exercises it.
+    /// Other workloads can still report incidental observations of the branch.
+    pub const STORAGE_COVERAGE: &'static [(Self, &'static str, AssertionKind)] = &[
+        (
+            Self::ErasureQuorum,
+            "ecstore.degraded_quorum_put_succeeded",
+            AssertionKind::Sometimes,
+        ),
+        (
+            Self::ErasureQuorum,
+            "ecstore.quorum_rejection",
+            AssertionKind::Sometimes,
+        ),
+        (
+            Self::ErasureQuorum,
+            "ecstore.write_quorum_rollback",
+            AssertionKind::Reachable,
+        ),
+        (
+            Self::BitrotHeal,
+            "ecstore.bitrot_transparently_reconstructed",
+            AssertionKind::Sometimes,
+        ),
+        (
+            Self::BitrotHeal,
+            "ecstore.heal_repaired_shards",
+            AssertionKind::Reachable,
+        ),
+        (
+            Self::DistributedLockSkew,
+            "ecstore.stale_fence_rejected",
+            AssertionKind::Reachable,
+        ),
+        (
+            Self::SwizzleClogChaos,
+            "ecstore.buggify_fired",
+            AssertionKind::Sometimes,
+        ),
+    ];
+
     pub const CORE: [ScenarioKind; 7] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
@@ -632,6 +672,11 @@ async fn run_scenario_async(
     seed: u64,
 ) -> ScenarioReport {
     let mut cluster = SimCluster::new(topology, seed);
+    for &(owner, id, kind) in ScenarioKind::STORAGE_COVERAGE {
+        if owner == scenario {
+            cluster.probes.register_must_hit(id, kind);
+        }
+    }
 
     let mut oracle = ConsistencyOracle::new(cluster.probes.clone());
     let workload_rng = cluster.rng.fork("workload");

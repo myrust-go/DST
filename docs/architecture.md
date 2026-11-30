@@ -29,7 +29,7 @@ RustFS commits object overwrites using a staged atomic protocol modeled directly
 
 `SimDiskIo::crash_and_reboot` supports two configurable [`CrashSemantics`](../crates/rustfs-dst-runtime/src/disk.rs):
 - **`CleanUnfsyncedDrop`** (default): discards every un-`fsync`ed file write and directory rename.
-- **`DirtySubsetAndSectorTear`** (ALICE / CrashMonkey mode, `crash_and_reboot_alice`): preserves already-`fsync`ed data 100% intact while deterministically persisting out-of-order 4 KiB dirty block subsets, 512 B sector tears, zero-filled delayed-allocation extents, or zero-length metadata-only inodes for un-`fsync_file`d writes — catching missing `fsync_file`-before-`rename` bugs that binary drop-all models miss.
+- **`DirtySubsetAndSectorTear`** (ALICE / CrashMonkey mode, `crash_and_reboot_alice`): preserves already-`fsync`ed data 100% intact while deterministically persisting complete writes, out-of-order 4 KiB dirty block subsets, 512 B sector tears, zero-filled delayed-allocation extents, or zero-length metadata-only inodes for un-`fsync_file`d writes — catching missing `fsync_file`-before-`rename` bugs that binary drop-all models miss.
 
 For the complete line-by-line non-determinism audit of `rustfs/rustfs`, zero-overhead `DstSimDisk: DiskAPI` + `TurmoilTonicConnector` Rust implementations, and 6 production `cargo-fuzz` targets, see [`docs/production-dst-and-fuzz-blueprint.zh-CN.md`](production-dst-and-fuzz-blueprint.zh-CN.md).
 
