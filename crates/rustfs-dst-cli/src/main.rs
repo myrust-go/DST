@@ -488,7 +488,19 @@ mod tests {
 
     #[test]
     fn groups_use_supported_cases_and_explicit_requests_report_incompatible_topologies() {
+        assert_eq!(
+            parse_scenarios("all", TopologyKind::ThreeByOne).unwrap(),
+            ScenarioKind::GAPS
+        );
+        assert_eq!(
+            parse_scenarios("all", TopologyKind::OneByFour).unwrap(),
+            ScenarioKind::ALL
+        );
         let single = TopologyKind::OneByOne;
+        assert_eq!(
+            parse_scenarios("hot-reload", single).unwrap(),
+            vec![ScenarioKind::PoolHotReloadExpansion]
+        );
         let supported = parse_scenarios("scanner", single).unwrap();
         assert!(supported.contains(&ScenarioKind::ScannerCheckpointFailover));
         assert!(!supported.contains(&ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot));

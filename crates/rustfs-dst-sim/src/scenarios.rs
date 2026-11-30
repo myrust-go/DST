@@ -321,14 +321,19 @@ impl ScenarioKind {
 
     /// Whether this scenario has the peers and storage layout its workload exercises.
     pub fn supports_topology(self, topology: TopologyKind) -> bool {
-        topology.spec().nodes > 1
+        if topology == TopologyKind::ThreeByOne {
+            // The EC:1 topology is exercised by the gap suite. Other fault matrices
+            // can combine two failed drives, exceeding this layout's parity budget.
+            return Self::GAPS.contains(&self);
+        }
+        // These fixtures remove or corrupt a drive while requiring a surviving copy.
+        topology != TopologyKind::OneByOne
             || !matches!(
                 self,
                 Self::ScannerAllDutiesConcurrent
                     | Self::ScannerCrossDutyOrderingChaos
                     | Self::ScannerFgIoIsolationAndBudget
                     | Self::ScannerDriveReplacementAndUnrecoverableBitrot
-                    | Self::PoolHotReloadExpansion
                     | Self::PoolHotReloadDecommission
             )
     }
