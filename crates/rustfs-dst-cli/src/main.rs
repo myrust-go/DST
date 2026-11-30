@@ -398,4 +398,27 @@ mod tests {
         assert_eq!(report.violations[0].invariant, "simulation_panic");
         assert_eq!(report.violations[0].detail, "initial write failed");
     }
+
+    #[test]
+    fn parses_scanner_scenario_group_aliases_without_duplicates() {
+        let concurrent = parse_scenarios("scanner-concurrent").expect("scanner-concurrent");
+        assert_eq!(
+            concurrent,
+            vec![
+                ScenarioKind::ScannerAllDutiesConcurrent,
+                ScenarioKind::ScannerCrossDutyOrderingChaos,
+                ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot,
+            ]
+        );
+
+        let perf = parse_scenarios("scanner-perf").expect("scanner-perf");
+        assert_eq!(perf, vec![ScenarioKind::ScannerFgIoIsolationAndBudget]);
+
+        let combined =
+            parse_scenarios("scanner-concurrent,scanner-perf,scanner").expect("combined aliases");
+        assert_eq!(combined.len(), ScenarioKind::SCANNER.len());
+        for expected in ScenarioKind::SCANNER {
+            assert!(combined.contains(&expected), "missing {expected:?}");
+        }
+    }
 }

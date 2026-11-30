@@ -46,7 +46,10 @@ use rustfs_dst_faults::crash::CrashPoint;
 use rustfs_dst_faults::probe::ProbeRegistry;
 use rustfs_dst_faults::scheduler::{FaultAction, SwizzleClogScheduler};
 use rustfs_dst_runtime::clock::{Clock, SimClock};
-use rustfs_dst_runtime::disk::{DiskIo, DiskMediaClass, IoClass, SimDiskIo, with_io_class};
+use rustfs_dst_runtime::disk::{
+    DiskIo, DiskMediaClass, DiskPerfConfig, IoClass, SimDiskIo, with_io_class,
+};
+use rustfs_dst_runtime::network::LinkFaultProfile;
 use rustfs_dst_runtime::rng::{RngSource, SimRng};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -155,6 +158,9 @@ struct IoBudgetInner {
 
 impl SimDiskIoBudget {
     pub const MAX_WAIT: Duration = Duration::from_secs(1);
+    /// Bound initial burst accumulation to a 100ms window so short scanner cycles
+    /// cannot coast through an entire pass on a pre-filled 1-second token reserve.
+    pub const BURST_WINDOW_SECS: f64 = 0.10;
 
     pub fn new(
         clock: SimClock,
@@ -168,9 +174,11 @@ impl SimDiskIoBudget {
                 media,
                 rate_iops,
                 rate_bytes_per_sec,
-                tokens_iops: rate_iops.map(|r| (r as f64).max(1.0)).unwrap_or(0.0),
+                tokens_iops: rate_iops
+                    .map(|r| ((r as f64) * Self::BURST_WINDOW_SECS).max(1.0))
+                    .unwrap_or(0.0),
                 tokens_bytes: rate_bytes_per_sec
-                    .map(|r| (r as f64).max(1.0))
+                    .map(|r| ((r as f64) * Self::BURST_WINDOW_SECS).max(1.0))
                     .unwrap_or(0.0),
                 refilled_ns: now_ns,
                 charged_ops: 0,
@@ -183,6 +191,7 @@ impl SimDiskIoBudget {
     }
 
     /// Charge `ops` and `bytes` and sleep out any token-bucket deficit on `SimClock`.
+    /// Preserves full negative token debt across calls rather than clamping away excess debt.
     pub async fn admit(&self, ops: u64, bytes: u64) -> Duration {
         let now_ns = self.clock.now_instant().0;
         let wait = {
@@ -194,7 +203,7 @@ impl SimDiskIoBudget {
 
             let mut wait_s = 0.0f64;
             if let Some(rate) = st.rate_iops {
-                let cap = (rate as f64).max(1.0);
+                let cap = ((rate as f64) * Self::BURST_WINDOW_SECS).max(1.0);
                 st.tokens_iops = (st.tokens_iops + elapsed_s * (rate as f64)).min(cap);
                 st.tokens_iops -= ops as f64;
                 if st.tokens_iops < 0.0 {
@@ -203,12 +212,11 @@ impl SimDiskIoBudget {
                     } else {
                         1.0
                     };
-                    st.tokens_iops = st.tokens_iops.max(-cap);
                     wait_s = wait_s.max(w);
                 }
             }
             if let Some(rate) = st.rate_bytes_per_sec {
-                let cap = (rate as f64).max(1.0);
+                let cap = ((rate as f64) * Self::BURST_WINDOW_SECS).max(1.0);
                 st.tokens_bytes = (st.tokens_bytes + elapsed_s * (rate as f64)).min(cap);
                 st.tokens_bytes -= bytes as f64;
                 if st.tokens_bytes < 0.0 {
@@ -217,7 +225,6 @@ impl SimDiskIoBudget {
                     } else {
                         1.0
                     };
-                    st.tokens_bytes = st.tokens_bytes.max(-cap);
                     wait_s = wait_s.max(w);
                 }
             }
@@ -273,7 +280,7 @@ impl SimWorkloadAdmission {
     pub fn active_foreground(&self) -> u64 {
         self.fg_reads
             .load(Ordering::Relaxed)
-            .max(self.fg_writes.load(Ordering::Relaxed))
+            .saturating_add(self.fg_writes.load(Ordering::Relaxed))
     }
 }
 
@@ -568,7 +575,10 @@ pub struct SimDataScanner {
     // State & Governance Metadata
     pub objects_a: BTreeMap<String, GovernedObject>,
     pub objects_b: BTreeMap<String, GovernedObject>,
-    pub tombstone_generations: BTreeMap<String, u64>,
+    /// Per-site `(site_label, "{bucket}/{key}")` highest deleted generation fence (INV-2).
+    pub tombstone_generations: BTreeMap<(String, String), u64>,
+    /// Idempotent per-site `(site_label, "{bucket}/{key}")` quarantine set (INV-7).
+    pub quarantined_keys: BTreeSet<(String, String)>,
     pub repl_target_offline: BTreeSet<String>,
     pub site_link_partitioned: bool,
     pub repl_mrf_backlog: VecDeque<(String, String, String)>, // (bucket, key, target)
@@ -579,6 +589,12 @@ pub struct SimDataScanner {
     pub last_bitrot_ns: u64,
     pub bucket_quantum_objects: usize,
     pub bucket_checkpoints: BTreeMap<String, String>,
+    /// Buckets that already finished their full 0..N scan in the active multi-cycle sweep.
+    pub sweep_completed_buckets: BTreeSet<String>,
+    /// Partial usage accumulator across checkpoint-sliced bucket scans.
+    pub in_progress_usage: BTreeMap<String, BucketUsageSnapshot>,
+    /// Latest completed per-bucket usage snapshots derived purely from drive-walk item scans.
+    pub completed_bucket_usage: BTreeMap<String, BucketUsageSnapshot>,
     pub leader_epoch: u64,
     pub cycle: u64,
     pub summary: SimScannerSummary,
@@ -615,6 +631,7 @@ impl SimDataScanner {
             objects_a: BTreeMap::new(),
             objects_b: BTreeMap::new(),
             tombstone_generations: BTreeMap::new(),
+            quarantined_keys: BTreeSet::new(),
             repl_target_offline: BTreeSet::new(),
             site_link_partitioned: false,
             repl_mrf_backlog: VecDeque::new(),
@@ -623,6 +640,9 @@ impl SimDataScanner {
             last_bitrot_ns: 0,
             bucket_quantum_objects: usize::MAX,
             bucket_checkpoints: BTreeMap::new(),
+            sweep_completed_buckets: BTreeSet::new(),
+            in_progress_usage: BTreeMap::new(),
+            completed_bucket_usage: BTreeMap::new(),
             leader_epoch: 1,
             cycle: 0,
             summary: SimScannerSummary {
@@ -631,6 +651,89 @@ impl SimDataScanner {
                 ..Default::default()
             },
         }
+    }
+
+    fn site_key(on_site_b: bool, full: &str) -> (String, String) {
+        (
+            if on_site_b { "site-b" } else { "site-a" }.to_string(),
+            full.to_string(),
+        )
+    }
+
+    fn record_tombstone(&mut self, on_site_b: bool, full: &str, generation: u64) {
+        let sk = Self::site_key(on_site_b, full);
+        let next = self
+            .tombstone_generations
+            .get(&sk)
+            .copied()
+            .unwrap_or(0)
+            .max(generation);
+        self.tombstone_generations.insert(sk, next);
+    }
+
+    fn tombstone_gen(&self, on_site_b: bool, full: &str) -> Option<u64> {
+        self.tombstone_generations
+            .get(&Self::site_key(on_site_b, full))
+            .copied()
+    }
+
+    fn is_quarantined(&self, on_site_b: bool, full: &str) -> bool {
+        if self
+            .quarantined_keys
+            .contains(&Self::site_key(on_site_b, full))
+        {
+            return true;
+        }
+        let map = if on_site_b {
+            &self.objects_b
+        } else {
+            &self.objects_a
+        };
+        map.get(full).is_some_and(|o| o.unrecoverable_quarantined)
+    }
+
+    fn quarantine_unrecoverable(
+        &mut self,
+        on_site_b: bool,
+        full: &str,
+        trace: &mut Vec<String>,
+        context: &str,
+    ) {
+        let sk = Self::site_key(on_site_b, full);
+        let newly_quarantined = self.quarantined_keys.insert(sk);
+        let map_mut = if on_site_b {
+            &mut self.objects_b
+        } else {
+            &mut self.objects_a
+        };
+        if let Some(obj) = map_mut.get_mut(full) {
+            obj.unrecoverable_quarantined = true;
+        }
+        if newly_quarantined {
+            self.summary.unrecoverable_quarantined += 1;
+            self.src_mut(ScannerWorkSource::Bitrot).failed += 1;
+            self.probes.reachable(
+                "scanner.unrecoverable_bitrot_contained",
+                json!({"key": full, "site": if on_site_b { "site-b" } else { "site-a" }, "context": context}),
+            );
+            trace.push(format!("unrecoverable_bitrot_contained={full}:{context}"));
+        }
+    }
+
+    fn default_repl_status_for_bucket(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> BTreeMap<String, ReplStatus> {
+        let mut repl_status = BTreeMap::new();
+        if let Some(rules) = self.bucket_repl_rules.get(bucket) {
+            for rule in rules {
+                if key.starts_with(&rule.prefix) {
+                    repl_status.insert(rule.target_name.clone(), ReplStatus::Pending);
+                }
+            }
+        }
+        repl_status
     }
 
     fn src_mut(&mut self, src: ScannerWorkSource) -> &mut SourceWorkCounters {
@@ -670,14 +773,11 @@ impl SimDataScanner {
 
         let now_ns = self.clock.now_instant().0;
         let full = format!("{bucket}/{key}");
-        let mut repl_status = BTreeMap::new();
-        if !on_site_b && let Some(rules) = self.bucket_repl_rules.get(bucket) {
-            for rule in rules {
-                if key.starts_with(&rule.prefix) {
-                    repl_status.insert(rule.target_name.clone(), ReplStatus::Pending);
-                }
-            }
-        }
+        let repl_status = if on_site_b {
+            BTreeMap::new()
+        } else {
+            self.default_repl_status_for_bucket(bucket, key)
+        };
         let site_stamp = now_ns.max(1);
         let obj = GovernedObject {
             bucket: bucket.to_string(),
@@ -704,6 +804,59 @@ impl SimDataScanner {
         } else {
             self.objects_a.insert(full, obj.clone());
         }
+        Ok(obj)
+    }
+
+    /// Ingest an inbound bucket-replication replica (`X-Amz-Replication-Status: REPLICA`)
+    /// onto Site A (and mirror onto `origin_target` if registered) so scanner loop-prevention
+    /// (`ReplStatus::Replica`) is exercised against active-active re-replication storms.
+    pub async fn ingest_inbound_bucket_replica(
+        &mut self,
+        bucket: &str,
+        key: &str,
+        payload: &[u8],
+        origin_target: &str,
+    ) -> Result<GovernedObject, StoreError> {
+        if let Some(peer) = self.repl_targets.get(origin_target).cloned() {
+            let pvia = peer.topology.node_ids()[0].clone();
+            let _ = with_io_class(
+                IoClass::ScannerBucketRepl,
+                peer.put_object(&pvia, bucket, key, payload, PutConditions::default()),
+            )
+            .await?;
+        }
+        let via = self.site_a.topology.node_ids()[0].clone();
+        let put_res = with_io_class(
+            IoClass::ScannerBucketRepl,
+            self.site_a
+                .put_object(&via, bucket, key, payload, PutConditions::default()),
+        )
+        .await?;
+        let now_ns = self.clock.now_instant().0;
+        let full = format!("{bucket}/{key}");
+        let mut repl_status = self.default_repl_status_for_bucket(bucket, key);
+        repl_status.insert(origin_target.to_string(), ReplStatus::Replica);
+        let obj = GovernedObject {
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            version_id: put_res.version_id,
+            generation: put_res.generation,
+            logical_size: payload.len() as u64,
+            payload_sha256: put_res.payload_sha256,
+            created_ns: now_ns,
+            tags: BTreeMap::new(),
+            worm_mode: None,
+            retain_until_ns: 0,
+            legal_hold: false,
+            deleted: false,
+            expired_by_ilm: false,
+            tier_stub: None,
+            repl_status,
+            site_origin: origin_target.to_string(),
+            site_stamp: now_ns.max(1),
+            unrecoverable_quarantined: false,
+        };
+        self.objects_a.insert(full, obj.clone());
         Ok(obj)
     }
 
@@ -741,14 +894,7 @@ impl SimDataScanner {
         .await
         .map_err(|e| e.to_string())?;
 
-        self.tombstone_generations.insert(
-            full.clone(),
-            self.tombstone_generations
-                .get(&full)
-                .copied()
-                .unwrap_or(0)
-                .max(del_res.generation),
-        );
+        self.record_tombstone(on_site_b, &full, del_res.generation);
         let map_mut = if on_site_b {
             &mut self.objects_b
         } else {
@@ -871,16 +1017,32 @@ impl SimDataScanner {
         }
 
         let mut served_buckets = BTreeSet::new();
-        let mut cycle_usage: BTreeMap<String, BucketUsageSnapshot> = BTreeMap::new();
+        let mut completed_in_cycle = 0u64;
+        let continuing_sweep = !self.bucket_checkpoints.is_empty();
+        if !continuing_sweep {
+            self.sweep_completed_buckets.clear();
+        }
+        self.completed_bucket_usage
+            .retain(|b, _| discovered_by_bucket.contains_key(b));
 
         for bucket in bucket_order {
+            if continuing_sweep && self.sweep_completed_buckets.contains(&bucket) {
+                continue;
+            }
             served_buckets.insert(bucket.clone());
-            let mut bucket_usage = BucketUsageSnapshot {
-                certified_cycle: cycle_id,
-                certified_epoch: self.leader_epoch,
-                ..Default::default()
-            };
             let resume_from = self.bucket_checkpoints.get(&bucket).cloned();
+            let mut bucket_usage = if resume_from.is_some() {
+                let mut partial = self.in_progress_usage.remove(&bucket).unwrap_or_default();
+                partial.certified_cycle = cycle_id;
+                partial.certified_epoch = self.leader_epoch;
+                partial
+            } else {
+                BucketUsageSnapshot {
+                    certified_cycle: cycle_id,
+                    certified_epoch: self.leader_epoch,
+                    ..Default::default()
+                }
+            };
             let keys: Vec<String> = discovered_by_bucket
                 .get(&bucket)
                 .cloned()
@@ -899,8 +1061,13 @@ impl SimDataScanner {
                 ops += 1;
                 self.summary.objects_scanned += 1;
 
+                let est_bytes = self
+                    .objects_a
+                    .get(&format!("{bucket}/{key}"))
+                    .map(|o| o.logical_size.max(512))
+                    .unwrap_or(1024);
                 let step_start = self.clock.now_instant();
-                self.pacing.admit_before_io(1, 512).await;
+                self.pacing.admit_before_io(1, est_bytes).await;
                 self.process_single_item(
                     &coord,
                     &bucket,
@@ -914,12 +1081,16 @@ impl SimDataScanner {
                     .clock
                     .now_instant()
                     .saturating_duration_since(step_start);
-                self.pacing.pace_op(elapsed, 1, 512).await;
+                self.pacing.pace_op(elapsed, 1, est_bytes).await;
             }
-            if !bucket_truncated {
+            if bucket_truncated {
+                self.in_progress_usage.insert(bucket, bucket_usage);
+            } else {
                 self.bucket_checkpoints.remove(&bucket);
+                self.sweep_completed_buckets.insert(bucket.clone());
+                self.completed_bucket_usage.insert(bucket, bucket_usage);
+                completed_in_cycle += 1;
             }
-            cycle_usage.insert(bucket, bucket_usage);
         }
 
         // 6. Drain Bucket Replication MRF retry backlog.
@@ -928,10 +1099,13 @@ impl SimDataScanner {
         // 7. Site Replication active-active boundary signal & anti-entropy reconciliation.
         ops += self.reconcile_site_replication(&coord, trace).await;
 
-        // 8. Publish certified usage snapshot once all bucket checkpoints have drained
-        // (testing CrashPoint::UsagePublishBeforeRename).
-        if self.bucket_checkpoints.is_empty() {
-            self.src_mut(ScannerWorkSource::Usage).checked += cycle_usage.len() as u64;
+        // 8. Publish certified usage snapshot directly from scanned `completed_bucket_usage`
+        // once all bucket checkpoints have drained (testing CrashPoint::UsagePublishBeforeRename).
+        if self.bucket_checkpoints.is_empty()
+            && self.completed_bucket_usage.len() == discovered_by_bucket.len()
+        {
+            self.sweep_completed_buckets.clear();
+            self.src_mut(ScannerWorkSource::Usage).checked += completed_in_cycle.max(1);
             let publish_key = format!("usage/cycle-{cycle_id}");
             let staged_ok = if self
                 .site_a
@@ -949,8 +1123,11 @@ impl SimDataScanner {
                 true
             };
             if staged_ok {
-                // Re-derive final certified bucket usage after site-replication/ILM/heal settles.
-                self.recompute_and_publish_certified_usage(cycle_id);
+                for snap in self.completed_bucket_usage.values_mut() {
+                    snap.certified_cycle = cycle_id;
+                    snap.certified_epoch = self.leader_epoch;
+                }
+                self.summary.published_usage = self.completed_bucket_usage.clone();
                 self.src_mut(ScannerWorkSource::Usage).executed +=
                     self.summary.published_usage.len() as u64;
             }
@@ -985,7 +1162,7 @@ impl SimDataScanner {
             ops += 1;
             let full = format!("{}/{}", intent.bucket, intent.key);
             // INV-2: Never resurrect an ILM-expired or deleted object via stale MRF/RR!
-            if let Some(&tomb_gen) = self.tombstone_generations.get(&full)
+            if let Some(tomb_gen) = self.tombstone_gen(false, &full)
                 && intent.generation < tomb_gen
             {
                 self.summary.resurrections_blocked += 1;
@@ -1025,12 +1202,7 @@ impl SimDataScanner {
                 }
                 Err(StoreError::UnrecoverableBitrot { .. }) => {
                     // Quarantine PERMANENT unrecoverable corruption instead of infinite retry storm (INV-7).
-                    if let Some(obj) = self.objects_a.get_mut(&full) {
-                        obj.unrecoverable_quarantined = true;
-                    }
-                    self.summary.unrecoverable_quarantined += 1;
-                    self.src_mut(ScannerWorkSource::Bitrot).failed += 1;
-                    trace.push(format!("quarantined_unrecoverable={full}"));
+                    self.quarantine_unrecoverable(false, &full, trace, "priority_heal_queue");
                 }
                 Err(_) => {
                     self.src_mut(ScannerWorkSource::Heal).failed += 1;
@@ -1069,6 +1241,109 @@ impl SimDataScanner {
         ops
     }
 
+    fn account_item_usage(
+        &mut self,
+        full: &str,
+        ilm_transitioned: bool,
+        bucket_usage: &mut BucketUsageSnapshot,
+    ) {
+        if let Some(cur) = self.objects_a.get(full).cloned() {
+            self.src_mut(ScannerWorkSource::Usage).checked += 1;
+            if cur.deleted {
+                bucket_usage.delete_markers += 1;
+            } else {
+                bucket_usage.live_objects += 1;
+                bucket_usage.logical_bytes += cur.logical_size;
+                if cur.tier_stub.is_some() || ilm_transitioned {
+                    bucket_usage.tiered_objects += 1;
+                }
+            }
+            for status in cur.repl_status.values() {
+                match status {
+                    ReplStatus::Completed => bucket_usage.replicated_objects += 1,
+                    ReplStatus::Pending => bucket_usage.pending_repl_objects += 1,
+                    ReplStatus::Failed => bucket_usage.failed_repl_objects += 1,
+                    ReplStatus::Replica => {}
+                }
+            }
+        }
+    }
+
+    /// Synchronize governance metadata for keys written or overwritten directly on `site_a`
+    /// outside `fg_put_object` (such as concurrent `cluster.put_object` foreground load),
+    /// ensuring drive-walked keys always undergo heal, bitrot, replication, and usage accounting.
+    async fn ensure_tracked_on_site_a(
+        &mut self,
+        coord: &str,
+        bucket: &str,
+        key: &str,
+    ) -> Option<GovernedObject> {
+        let full = format!("{bucket}/{key}");
+        let needs_inspect = match self.objects_a.get(&full) {
+            None => true,
+            Some(existing) => existing.site_origin == "external",
+        };
+        if needs_inspect {
+            let inspected = with_io_class(
+                IoClass::ScannerUsage,
+                self.site_a.inspect_object_state(coord, bucket, key),
+            )
+            .await;
+            match inspected {
+                Ok(Some(meta)) => {
+                    let now_ns = self.clock.now_instant().0;
+                    let repl_status = self.default_repl_status_for_bucket(bucket, key);
+                    let entry =
+                        self.objects_a
+                            .entry(full.clone())
+                            .or_insert_with(|| GovernedObject {
+                                bucket: bucket.to_string(),
+                                key: key.to_string(),
+                                version_id: meta.version_id.clone(),
+                                generation: meta.generation,
+                                logical_size: meta.orig_len as u64,
+                                payload_sha256: meta.payload_sha256.clone(),
+                                created_ns: now_ns,
+                                tags: BTreeMap::new(),
+                                worm_mode: None,
+                                retain_until_ns: 0,
+                                legal_hold: false,
+                                deleted: meta.is_delete_marker,
+                                expired_by_ilm: false,
+                                tier_stub: None,
+                                repl_status: repl_status.clone(),
+                                site_origin: "external".to_string(),
+                                site_stamp: now_ns.max(1),
+                                unrecoverable_quarantined: false,
+                            });
+                    if meta.generation > entry.generation {
+                        entry.generation = meta.generation;
+                        entry.version_id = meta.version_id;
+                        entry.logical_size = meta.orig_len as u64;
+                        entry.payload_sha256 = meta.payload_sha256;
+                        entry.deleted = meta.is_delete_marker;
+                        entry.site_stamp = now_ns.max(entry.site_stamp + 1);
+                        entry.repl_status = repl_status;
+                    }
+                }
+                Ok(None) => {
+                    // Only uncommitted orphans on disk: reconcile via heal and skip usage.
+                    let _ = with_io_class(
+                        IoClass::ScannerHeal,
+                        self.site_a.scrub_and_heal_object(coord, bucket, key),
+                    )
+                    .await;
+                    return None;
+                }
+                Err(_) => {
+                    self.src_mut(ScannerWorkSource::Heal).failed += 1;
+                    return self.objects_a.get(&full).cloned();
+                }
+            }
+        }
+        self.objects_a.get(&full).cloned()
+    }
+
     async fn process_single_item(
         &mut self,
         coord: &str,
@@ -1081,13 +1356,15 @@ impl SimDataScanner {
         let full = format!("{bucket}/{key}");
         let now_ns = self.clock.now_instant().0;
 
-        let Some(obj_snapshot) = self.objects_a.get(&full).cloned() else {
+        let Some(obj_snapshot) = self.ensure_tracked_on_site_a(coord, bucket, key).await else {
             return;
         };
 
-        // Skip already quarantined unrecoverable objects cleanly (INV-7).
-        if obj_snapshot.unrecoverable_quarantined {
+        // Skip already quarantined unrecoverable objects cleanly while preserving on-disk
+        // metadata usage accounting (INV-5 & INV-7).
+        if self.is_quarantined(false, &full) {
             self.src_mut(ScannerWorkSource::Bitrot).skipped += 1;
+            self.account_item_usage(&full, false, bucket_usage);
             return;
         }
 
@@ -1141,14 +1418,7 @@ impl SimDataScanner {
                     if let Ok(dr) = del_res {
                         ilm_deleted = true;
                         self.src_mut(ScannerWorkSource::Lifecycle).executed += 1;
-                        self.tombstone_generations.insert(
-                            full.clone(),
-                            self.tombstone_generations
-                                .get(&full)
-                                .copied()
-                                .unwrap_or(0)
-                                .max(dr.generation),
-                        );
+                        self.record_tombstone(false, &full, dr.generation);
                         // Remote tier free-version GC + CrashPoint::IlmDeleteBeforeRemoteFree.
                         if let Some(stub) = &obj_snapshot.tier_stub
                             && let Some(tier) = self.remote_tiers.get(&stub.tier_name).cloned()
@@ -1182,7 +1452,9 @@ impl SimDataScanner {
                             obj.site_stamp = now_ns.max(obj.site_stamp + 1);
                             // INV-4: If bucket replication rules propagate delete markers, mark pending.
                             for status in obj.repl_status.values_mut() {
-                                *status = ReplStatus::Pending;
+                                if *status != ReplStatus::Replica {
+                                    *status = ReplStatus::Pending;
+                                }
                             }
                         }
                         // Immediately settle delete marker replication if applicable (INV-4).
@@ -1203,37 +1475,39 @@ impl SimDataScanner {
                     && let Some(tier) = self.remote_tiers.get(tier_name).cloned()
                 {
                     self.src_mut(ScannerWorkSource::Lifecycle).queued += 1;
-                    self.pacing.admit_before_io(4, 4096).await;
+                    self.pacing
+                        .admit_before_io(4, obj_snapshot.logical_size.max(1024))
+                        .await;
                     // INV-1 (Heal-Before-Propagate): Deep heal & verify payload BEFORE transitioning!
                     match with_io_class(
                         IoClass::ScannerBitrot,
-                        self.site_a.heal_object_locked(coord, bucket, key),
+                        self.site_a.scrub_and_heal_object(coord, bucket, key),
                     )
                     .await
                     {
-                        Ok(healed) if healed > 0 => {
-                            self.summary.bitrot_healed_before_propagate += 1;
-                            self.src_mut(ScannerWorkSource::Bitrot).executed += 1;
-                            self.src_mut(ScannerWorkSource::Heal).queued += 1;
-                            self.src_mut(ScannerWorkSource::Heal).executed += 1;
-                            self.probes.reachable(
-                                "scanner.heal_before_ilm_transition",
-                                json!({"key": full, "healed": healed}),
-                            );
+                        Ok(healed) => {
+                            if healed > 0 {
+                                self.summary.bitrot_healed_before_propagate += 1;
+                                self.src_mut(ScannerWorkSource::Bitrot).executed += 1;
+                                self.src_mut(ScannerWorkSource::Heal).queued += 1;
+                                self.src_mut(ScannerWorkSource::Heal).executed += 1;
+                                self.probes.reachable(
+                                    "scanner.heal_before_ilm_transition",
+                                    json!({"key": full, "healed": healed}),
+                                );
+                            }
                         }
                         Err(StoreError::UnrecoverableBitrot { .. }) => {
-                            if let Some(obj) = self.objects_a.get_mut(&full) {
-                                obj.unrecoverable_quarantined = true;
-                            }
-                            self.summary.unrecoverable_quarantined += 1;
-                            self.src_mut(ScannerWorkSource::Bitrot).failed += 1;
-                            self.probes.reachable(
-                                "scanner.unrecoverable_bitrot_contained",
-                                json!({"key": full}),
-                            );
+                            self.quarantine_unrecoverable(false, &full, trace, "ilm_transition");
+                            self.src_mut(ScannerWorkSource::Lifecycle).failed += 1;
+                            self.account_item_usage(&full, false, bucket_usage);
+                            return;
+                        }
+                        Err(_) => {
+                            self.src_mut(ScannerWorkSource::Heal).failed += 1;
+                            self.src_mut(ScannerWorkSource::Lifecycle).failed += 1;
                             break;
                         }
-                        _ => {}
                     }
                     let got = with_io_class(
                         IoClass::ScannerLifecycle,
@@ -1284,8 +1558,8 @@ impl SimDataScanner {
             }
         }
 
-        // --- Step B: Deep Bitrot & Background Heal (for retained objects) ---
-        if !ilm_deleted {
+        // --- Step B: Deep Bitrot & Background Heal (for retained non-quarantined objects) ---
+        if !ilm_deleted && !self.is_quarantined(false, &full) {
             let object_age_ns = now_ns.saturating_sub(obj_snapshot.created_ns);
             let run_deep = deep_bitrot_active && object_age_ns >= self.deep_verify_cooldown_ns;
             if run_deep {
@@ -1298,9 +1572,14 @@ impl SimDataScanner {
             } else {
                 IoClass::ScannerHeal
             };
-            self.pacing.admit_before_io(2, 2048).await;
-            let heal_res =
-                with_io_class(io_class, self.site_a.heal_object_locked(coord, bucket, key)).await;
+            self.pacing
+                .admit_before_io(2, obj_snapshot.logical_size.max(1024))
+                .await;
+            let heal_res = with_io_class(
+                io_class,
+                self.site_a.scrub_and_heal_object(coord, bucket, key),
+            )
+            .await;
             match heal_res {
                 Ok(repaired) => {
                     if repaired > 0 {
@@ -1316,16 +1595,8 @@ impl SimDataScanner {
                     }
                 }
                 Err(StoreError::UnrecoverableBitrot { .. }) => {
-                    if let Some(obj) = self.objects_a.get_mut(&full) {
-                        obj.unrecoverable_quarantined = true;
-                    }
-                    self.summary.unrecoverable_quarantined += 1;
-                    self.src_mut(ScannerWorkSource::Bitrot).failed += 1;
-                    self.probes.reachable(
-                        "scanner.unrecoverable_bitrot_contained",
-                        json!({"key": full}),
-                    );
-                    trace.push(format!("unrecoverable_bitrot_contained={full}"));
+                    self.quarantine_unrecoverable(false, &full, trace, "deep_bitrot");
+                    self.account_item_usage(&full, false, bucket_usage);
                     return;
                 }
                 Err(_) => {
@@ -1339,26 +1610,7 @@ impl SimDataScanner {
         }
 
         // --- Step D: Per-item Usage Accounting ---
-        if let Some(cur) = self.objects_a.get(&full).cloned() {
-            self.src_mut(ScannerWorkSource::Usage).checked += 1;
-            if cur.deleted {
-                bucket_usage.delete_markers += 1;
-            } else {
-                bucket_usage.live_objects += 1;
-                bucket_usage.logical_bytes += cur.logical_size;
-                if cur.tier_stub.is_some() || ilm_transitioned {
-                    bucket_usage.tiered_objects += 1;
-                }
-            }
-            for status in cur.repl_status.values() {
-                match status {
-                    ReplStatus::Completed => bucket_usage.replicated_objects += 1,
-                    ReplStatus::Pending => bucket_usage.pending_repl_objects += 1,
-                    ReplStatus::Failed => bucket_usage.failed_repl_objects += 1,
-                    ReplStatus::Replica => {}
-                }
-            }
-        }
+        self.account_item_usage(&full, ilm_transitioned, bucket_usage);
     }
 
     async fn process_bucket_replication(
@@ -1455,32 +1707,46 @@ impl SimDataScanner {
             }
 
             // INV-1 (Heal-Before-Propagate): Repair any degraded/bitrot shards before replicating!
-            self.pacing.admit_before_io(4, 4096).await;
+            self.pacing
+                .admit_before_io(4, obj.logical_size.max(1024))
+                .await;
             match with_io_class(
                 IoClass::ScannerBitrot,
-                self.site_a.heal_object_locked(coord, bucket, key),
+                self.site_a.scrub_and_heal_object(coord, bucket, key),
             )
             .await
             {
-                Ok(healed) if healed > 0 => {
-                    self.summary.bitrot_healed_before_propagate += 1;
-                    self.src_mut(ScannerWorkSource::Bitrot).executed += 1;
-                    self.src_mut(ScannerWorkSource::Heal).queued += 1;
-                    self.src_mut(ScannerWorkSource::Heal).executed += 1;
-                    self.probes.reachable(
-                        "scanner.heal_before_bucket_replication",
-                        json!({"key": full, "healed": healed}),
-                    );
+                Ok(healed) => {
+                    if healed > 0 {
+                        self.summary.bitrot_healed_before_propagate += 1;
+                        self.src_mut(ScannerWorkSource::Bitrot).executed += 1;
+                        self.src_mut(ScannerWorkSource::Heal).queued += 1;
+                        self.src_mut(ScannerWorkSource::Heal).executed += 1;
+                        self.probes.reachable(
+                            "scanner.heal_before_bucket_replication",
+                            json!({"key": full, "healed": healed}),
+                        );
+                    }
                 }
                 Err(StoreError::UnrecoverableBitrot { .. }) => {
+                    self.quarantine_unrecoverable(false, &full, trace, "bucket_replication");
+                    self.src_mut(ScannerWorkSource::BucketReplication).failed += 1;
+                    return;
+                }
+                Err(_) => {
                     if let Some(o) = self.objects_a.get_mut(&full) {
-                        o.unrecoverable_quarantined = true;
+                        o.repl_status
+                            .insert(rule.target_name.clone(), ReplStatus::Failed);
                     }
-                    self.summary.unrecoverable_quarantined += 1;
-                    trace.push(format!("repl_skipped_unrecoverable={full}"));
+                    self.repl_mrf_backlog.push_back((
+                        bucket.to_string(),
+                        key.to_string(),
+                        rule.target_name.clone(),
+                    ));
+                    self.src_mut(ScannerWorkSource::Heal).failed += 1;
+                    self.src_mut(ScannerWorkSource::BucketReplication).failed += 1;
                     continue;
                 }
-                _ => {}
             }
 
             let got = with_io_class(
@@ -1629,25 +1895,31 @@ impl SimDataScanner {
                 )
             };
 
-            // INV-2 guard: never let a stale live peer overwrite a newer local ILM/delete tombstone.
+            // INV-2 guard (symmetric across Site A and Site B): never let a stale live peer
+            // overwrite a newer local ILM/delete tombstone on either site.
+            let dst_map_ref = if dst_is_b {
+                &self.objects_b
+            } else {
+                &self.objects_a
+            };
             if !winner.deleted
-                && let Some(&tomb_gen) = self.tombstone_generations.get(&full)
-                && !dst_is_b
-                && self
-                    .objects_a
+                && let Some(tomb_gen) = self.tombstone_gen(dst_is_b, &full)
+                && dst_map_ref
                     .get(&full)
                     .is_some_and(|local| local.deleted && local.generation >= tomb_gen)
             {
                 self.summary.resurrections_blocked += 1;
                 self.probes.reachable(
                     "scanner.site_repl_resurrection_blocked",
-                    json!({"key": full}),
+                    json!({"key": full, "dst_site": if dst_is_b { "site-b" } else { "site-a" }}),
                 );
                 continue;
             }
 
             self.src_mut(ScannerWorkSource::SiteReplication).queued += 1;
-            self.pacing.admit_before_io(4, 4096).await;
+            self.pacing
+                .admit_before_io(4, winner.logical_size.max(1024))
+                .await;
             ops += 1;
 
             if winner.deleted {
@@ -1666,15 +1938,23 @@ impl SimDataScanner {
                     self.src_mut(ScannerWorkSource::SiteReplication).skipped += 1;
                     continue;
                 }
-                if with_io_class(
+                if let Ok(del_res) = with_io_class(
                     IoClass::ScannerSiteRepl,
                     dst_cluster.delete_object(&dst_coord, &winner.bucket, &winner.key),
                 )
                 .await
-                .is_ok()
                 {
+                    self.record_tombstone(dst_is_b, &full, del_res.generation);
                     let mut synced = winner.clone();
                     synced.deleted = true;
+                    synced.generation = del_res.generation;
+                    synced.version_id = del_res.version_id;
+                    synced.tier_stub = None;
+                    synced.repl_status = if dst_is_b {
+                        BTreeMap::new()
+                    } else {
+                        self.default_repl_status_for_bucket(&winner.bucket, &winner.key)
+                    };
                     if dst_is_b {
                         self.objects_b.insert(full.clone(), synced);
                     } else {
@@ -1686,21 +1966,35 @@ impl SimDataScanner {
                 }
             } else {
                 // INV-1: Heal source bitrot before syncing across sites!
-                if let Ok(healed) = with_io_class(
+                let src_is_b = !a_wins;
+                match with_io_class(
                     IoClass::ScannerBitrot,
-                    src_cluster.heal_object_locked(&src_coord, &winner.bucket, &winner.key),
+                    src_cluster.scrub_and_heal_object(&src_coord, &winner.bucket, &winner.key),
                 )
                 .await
-                    && healed > 0
                 {
-                    self.summary.bitrot_healed_before_propagate += 1;
-                    self.src_mut(ScannerWorkSource::Bitrot).executed += 1;
-                    self.src_mut(ScannerWorkSource::Heal).queued += 1;
-                    self.src_mut(ScannerWorkSource::Heal).executed += 1;
-                    self.probes.reachable(
-                        "scanner.heal_before_site_replication",
-                        json!({"key": full, "healed": healed}),
-                    );
+                    Ok(healed) => {
+                        if healed > 0 {
+                            self.summary.bitrot_healed_before_propagate += 1;
+                            self.src_mut(ScannerWorkSource::Bitrot).executed += 1;
+                            self.src_mut(ScannerWorkSource::Heal).queued += 1;
+                            self.src_mut(ScannerWorkSource::Heal).executed += 1;
+                            self.probes.reachable(
+                                "scanner.heal_before_site_replication",
+                                json!({"key": full, "healed": healed}),
+                            );
+                        }
+                    }
+                    Err(StoreError::UnrecoverableBitrot { .. }) => {
+                        self.quarantine_unrecoverable(src_is_b, &full, trace, "site_replication");
+                        self.src_mut(ScannerWorkSource::SiteReplication).failed += 1;
+                        continue;
+                    }
+                    Err(_) => {
+                        self.src_mut(ScannerWorkSource::Heal).failed += 1;
+                        self.src_mut(ScannerWorkSource::SiteReplication).failed += 1;
+                        continue;
+                    }
                 }
 
                 if let Ok(got) = with_io_class(
@@ -1708,7 +2002,7 @@ impl SimDataScanner {
                     src_cluster.get_object(&src_coord, &winner.bucket, &winner.key),
                 )
                 .await
-                    && with_io_class(
+                    && let Ok(put_res) = with_io_class(
                         IoClass::ScannerSiteRepl,
                         dst_cluster.put_object(
                             &dst_coord,
@@ -1719,10 +2013,30 @@ impl SimDataScanner {
                         ),
                     )
                     .await
-                    .is_ok()
                 {
+                    let prev_dst = if dst_is_b {
+                        self.objects_b.get(&full)
+                    } else {
+                        self.objects_a.get(&full)
+                    };
+                    let preserved_tier_stub = prev_dst
+                        .filter(|d| d.payload_sha256 == got.payload_sha256)
+                        .and_then(|d| d.tier_stub.clone());
+                    let dst_repl_status = if dst_is_b {
+                        BTreeMap::new()
+                    } else if let Some(prev) =
+                        prev_dst.filter(|d| d.payload_sha256 == got.payload_sha256)
+                    {
+                        prev.repl_status.clone()
+                    } else {
+                        self.default_repl_status_for_bucket(&winner.bucket, &winner.key)
+                    };
                     let mut synced = winner.clone();
+                    synced.generation = put_res.generation;
+                    synced.version_id = put_res.version_id;
                     synced.payload_sha256 = got.payload_sha256;
+                    synced.tier_stub = preserved_tier_stub;
+                    synced.repl_status = dst_repl_status;
                     if dst_is_b {
                         self.objects_b.insert(full.clone(), synced);
                     } else {
@@ -1735,38 +2049,6 @@ impl SimDataScanner {
             }
         }
         ops
-    }
-
-    fn recompute_and_publish_certified_usage(&mut self, cycle_id: u64) {
-        let mut published: BTreeMap<String, BucketUsageSnapshot> = BTreeMap::new();
-        for obj in self.objects_a.values() {
-            let entry =
-                published
-                    .entry(obj.bucket.clone())
-                    .or_insert_with(|| BucketUsageSnapshot {
-                        certified_cycle: cycle_id,
-                        certified_epoch: self.leader_epoch,
-                        ..Default::default()
-                    });
-            if obj.deleted {
-                entry.delete_markers += 1;
-            } else {
-                entry.live_objects += 1;
-                entry.logical_bytes += obj.logical_size;
-                if obj.tier_stub.is_some() {
-                    entry.tiered_objects += 1;
-                }
-            }
-            for status in obj.repl_status.values() {
-                match status {
-                    ReplStatus::Completed => entry.replicated_objects += 1,
-                    ReplStatus::Pending => entry.pending_repl_objects += 1,
-                    ReplStatus::Failed => entry.failed_repl_objects += 1,
-                    ReplStatus::Replica => {}
-                }
-            }
-        }
-        self.summary.published_usage = published;
     }
 
     /// Verify INV-1 through INV-7 end-to-end against real `SimCluster`s and `SimRemoteTier`s.
@@ -1968,15 +2250,43 @@ impl SimDataScanner {
             }
         }
 
-        // INV-5: Certified usage matches exact ground-truth live objects & logical bytes on Site A.
+        // INV-5: Certified usage matches independent ground-truth quorum state scanned
+        // directly from `self.site_a`'s physical simulated drives (never `self.objects_a`).
+        let mut on_disk_by_bucket: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (node_id, drive_idx, _) in self.site_a.drive_slots() {
+            for (b, k) in self.site_a.scan_drive_objects(&node_id, drive_idx) {
+                on_disk_by_bucket.entry(b).or_default().insert(k);
+            }
+        }
+        for b in self.summary.published_usage.keys() {
+            on_disk_by_bucket.entry(b.clone()).or_default();
+        }
         let mut expected_usage: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new(); // (live, del, bytes)
-        for obj in self.objects_a.values() {
-            let e = expected_usage.entry(obj.bucket.clone()).or_default();
-            if obj.deleted {
-                e.1 += 1;
-            } else {
-                e.0 += 1;
-                e.2 += obj.logical_size;
+        for (bucket, keys) in on_disk_by_bucket {
+            let entry = expected_usage.entry(bucket.clone()).or_default();
+            for key in keys {
+                match self
+                    .site_a
+                    .inspect_object_state(&via_a, &bucket, &key)
+                    .await
+                {
+                    Ok(Some(meta)) => {
+                        if meta.is_delete_marker {
+                            entry.1 += 1;
+                        } else {
+                            entry.0 += 1;
+                            entry.2 += meta.orig_len as u64;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        oracle.record_violation(
+                            "inv5_certified_usage",
+                            format!("{bucket}/{key}"),
+                            format!("failed reading ground-truth object state on site_a: {e}"),
+                        );
+                    }
+                }
             }
         }
         for (bucket, (exp_live, exp_del, exp_bytes)) in expected_usage {
@@ -2244,6 +2554,20 @@ pub async fn run_scanner_all_duties_concurrent_scenario(
         ops += 1;
     }
 
+    // Seed an inbound `ReplStatus::Replica` object to exercise active-active bucket-replication
+    // loop prevention (`replication_loops_blocked > 0`).
+    let inbound_p = deterministic_bytes(&rng, 512, 1024);
+    scanner
+        .ingest_inbound_bucket_replica(
+            "bkt-repl",
+            "prod/inbound-replica-0",
+            &inbound_p,
+            "dr-target",
+        )
+        .await
+        .expect("seed inbound bucket replica");
+    ops += 1;
+
     // Active-active Site Replication objects written on BOTH Site A and Site B while WAN partitioned.
     scanner.site_link_partitioned = true;
     for i in 0..2 {
@@ -2341,6 +2665,18 @@ pub async fn run_scanner_all_duties_concurrent_scenario(
         clock.advance(Duration::from_secs(5));
         ops += scanner.run_cycle(trace).await;
     }
+    for _ in 0..8 {
+        if scanner.bucket_checkpoints.is_empty() {
+            break;
+        }
+        clock.advance(Duration::from_secs(1));
+        ops += scanner.run_cycle(trace).await;
+    }
+    probes.always(
+        "invariant.inv4_repl_loop_blocked",
+        scanner.summary.replication_loops_blocked > 0,
+        json!({"loops_blocked": scanner.summary.replication_loops_blocked}),
+    );
 
     // Verify all 7 correctness invariants (INV-1..INV-7) & 6-source anti-vacuity!
     scanner.verify_invariants(oracle, true).await;
@@ -2375,7 +2711,12 @@ pub async fn run_scanner_cross_duty_ordering_chaos_scenario(
 ) -> u64 {
     let clock = SimClock::new().with_auto_advance(true);
     let rng = SimRng::from_seed(seed).fork("scanner-cross-duty-chaos");
-    let cfg = ClusterSimConfig {
+    let cfg_a = ClusterSimConfig {
+        auto_advance_clock: true,
+        disk_perf: Some(DiskPerfConfig::flash_default()),
+        buggify_prob: 0.45,
+    };
+    let cfg_peer = ClusterSimConfig {
         auto_advance_clock: true,
         disk_perf: None,
         buggify_prob: 0.45,
@@ -2384,19 +2725,19 @@ pub async fn run_scanner_cross_duty_ordering_chaos_scenario(
         topology,
         seed.wrapping_add(401),
         clock.clone(),
-        cfg.clone(),
+        cfg_a,
     ));
     let site_b = Arc::new(SimCluster::new_with_shared_clock(
         topology,
         seed.wrapping_add(502),
         clock.clone(),
-        cfg.clone(),
+        cfg_peer.clone(),
     ));
     let repl_target = Arc::new(SimCluster::new_with_shared_clock(
         topology,
         seed.wrapping_add(603),
         clock.clone(),
-        cfg,
+        cfg_peer,
     ));
 
     let mut repl_targets = BTreeMap::new();
@@ -2582,6 +2923,11 @@ pub async fn run_scanner_cross_duty_ordering_chaos_scenario(
         topology.drives_per_node,
         rng.fork("chaos-sched"),
     );
+    let mut live_corrupt_slots: BTreeSet<(String, usize)> = BTreeSet::from([(nodes[0].clone(), 0)]);
+    let mut tier_corrupt_slots: BTreeSet<(String, usize)> = BTreeSet::from([(nodes[0].clone(), 0)]);
+    let mut enospc_slots: BTreeSet<(String, usize)> = BTreeSet::new();
+    let max_tolerable_fault_drives = topology.parity_shards;
+
     let plan = scheduler.generate_scanner_chaos_plan(8, &["dr-chaos".to_string()]);
     for action in plan {
         match action {
@@ -2593,6 +2939,25 @@ pub async fn run_scanner_cross_duty_ordering_chaos_scenario(
             }
             FaultAction::IsolateNode { node } => {
                 site_a.network.isolate_node(&node);
+            }
+            FaultAction::ClogLink {
+                from,
+                to,
+                drop_pct,
+                reply_drop_pct,
+                max_delay_ms,
+            } => {
+                site_a.network.set_link_profile(
+                    from,
+                    to,
+                    LinkFaultProfile {
+                        partitioned: false,
+                        drop_prob: f64::from(drop_pct) / 100.0,
+                        post_apply_reply_drop_prob: f64::from(reply_drop_pct) / 100.0,
+                        min_delay_ms: 1,
+                        max_delay_ms,
+                    },
+                );
             }
             FaultAction::CrashNode { node } => {
                 site_a.crash_node(&node);
@@ -2606,6 +2971,73 @@ pub async fn run_scanner_cross_duty_ordering_chaos_scenario(
             FaultAction::DriveOnline { node, drive_idx } => {
                 site_a.set_drive_offline(&node, drive_idx, false);
             }
+            FaultAction::ClockSkew { node, skew_ms } => {
+                site_a.clock.set_node_skew_ms(&node, skew_ms);
+                probes.reachable(
+                    "scanner.chaos_clock_skew_injected",
+                    json!({"node": node, "skew_ms": skew_ms}),
+                );
+            }
+            FaultAction::BitrotShard { node, drive_idx } => {
+                if live_corrupt_slots.len() < max_tolerable_fault_drives
+                    && site_a.inject_object_bitrot(
+                        &node,
+                        drive_idx,
+                        "chaos-bkt",
+                        &live_obj.key,
+                        &live_obj.version_id,
+                    )
+                {
+                    live_corrupt_slots.insert((node, drive_idx));
+                }
+            }
+            FaultAction::TailTruncateShard { node, drive_idx } => {
+                if tier_corrupt_slots.len() < max_tolerable_fault_drives
+                    && site_a.inject_object_tail_truncate(
+                        &node,
+                        drive_idx,
+                        "chaos-bkt",
+                        &tier_obj.key,
+                        &tier_obj.version_id,
+                        1,
+                    )
+                {
+                    tier_corrupt_slots.insert((node, drive_idx));
+                }
+            }
+            FaultAction::WipeDrive { node, drive_idx } => {
+                if live_corrupt_slots.len() < max_tolerable_fault_drives
+                    && tier_corrupt_slots.len() < max_tolerable_fault_drives
+                {
+                    site_a.wipe_drive(&node, drive_idx);
+                    live_corrupt_slots.insert((node.clone(), drive_idx));
+                    tier_corrupt_slots.insert((node, drive_idx));
+                }
+            }
+            FaultAction::DriveGraySlow {
+                node,
+                drive_idx,
+                factor,
+            } => {
+                site_a.set_drive_gray_slowdown(&node, drive_idx, factor);
+                probes.reachable(
+                    "scanner.chaos_drive_gray_slow_injected",
+                    json!({"node": node, "drive": drive_idx, "factor": factor}),
+                );
+            }
+            FaultAction::DriveEnospc { node, drive_idx } => {
+                let max_enospc = topology.total_drives.saturating_sub(topology.write_quorum);
+                if enospc_slots.len() < max_enospc
+                    || enospc_slots.contains(&(node.clone(), drive_idx))
+                {
+                    site_a.set_drive_capacity(&node, drive_idx, Some(0));
+                    enospc_slots.insert((node.clone(), drive_idx));
+                    probes.reachable(
+                        "scanner.chaos_drive_enospc_injected",
+                        json!({"node": node, "drive": drive_idx}),
+                    );
+                }
+            }
             FaultAction::RemoteTargetOutage { target, down } => {
                 if down {
                     scanner.repl_target_offline.insert(target);
@@ -2613,31 +3045,12 @@ pub async fn run_scanner_cross_duty_ordering_chaos_scenario(
                     scanner.repl_target_offline.remove(&target);
                 }
             }
-            FaultAction::BitrotShard { node, drive_idx } => {
-                let _ = site_a.inject_object_bitrot(
-                    &node,
-                    drive_idx,
-                    "chaos-bkt",
-                    &live_obj.key,
-                    &live_obj.version_id,
-                );
-            }
-            FaultAction::TailTruncateShard { node, drive_idx } => {
-                let _ = site_a.inject_object_tail_truncate(
-                    &node,
-                    drive_idx,
-                    "chaos-bkt",
-                    &tier_obj.key,
-                    &tier_obj.version_id,
-                    1,
-                );
-            }
             FaultAction::HealAll => {
                 site_a.heal_infrastructure();
+                enospc_slots.clear();
                 scanner.repl_target_offline.clear();
                 scanner.site_link_partitioned = false;
             }
-            _ => {}
         }
         clock.advance(Duration::from_secs(6));
         ops += scanner.run_cycle(trace).await;
@@ -2869,21 +3282,122 @@ mod tests {
     #[tokio::test]
     async fn disk_io_budget_throttles_when_iops_or_bytes_exceeded() {
         let clock = SimClock::new().with_auto_advance(true);
-        let budget = SimDiskIoBudget::new(clock, DiskMediaClass::Rotational, Some(10), Some(4096));
-        // Drain IOPS token bucket within the same virtual timestamp.
-        for _ in 0..10 {
+        // 20 IOPS with 100ms burst window -> initial burst cap is 2.0 tokens.
+        let budget = SimDiskIoBudget::new(clock, DiskMediaClass::Rotational, Some(20), Some(4096));
+        for _ in 0..2 {
             assert_eq!(budget.admit(1, 128).await, Duration::ZERO);
         }
-        // 11th op MUST be delayed by >= 100ms (1 / 10 IOPS).
+        // 3rd op MUST be delayed by >= 50ms (1 / 20 IOPS).
         let wait = budget.admit(1, 128).await;
         assert!(
-            wait >= Duration::from_millis(99),
-            "expected >=100ms wait, got {wait:?}"
+            wait >= Duration::from_millis(49),
+            "expected >=50ms wait, got {wait:?}"
+        );
+        // Charging a large multi-op burst (30 ops = 1.5s at 20 IOPS) caps single sleep at 1s
+        // while preserving the remaining 0.5s negative debt for the next admit!
+        let capped_wait = budget.admit(30, 128).await;
+        assert_eq!(capped_wait, SimDiskIoBudget::MAX_WAIT);
+        let residual_debt_wait = budget.admit(1, 128).await;
+        assert!(
+            residual_debt_wait >= Duration::from_millis(540),
+            "expected preserved negative debt (~550ms), got {residual_debt_wait:?}"
         );
         let (_media, charged_ops, charged_bytes, wait_events, _wait_ns) = budget.snapshot();
-        assert_eq!(charged_ops, 11);
-        assert_eq!(charged_bytes, 11 * 128);
-        assert!(wait_events >= 1);
+        assert_eq!(charged_ops, 34);
+        assert_eq!(charged_bytes, 5 * 128);
+        assert!(wait_events >= 3);
+    }
+
+    #[tokio::test]
+    async fn ilm_transition_unrecoverable_bitrot_quarantines_once_without_double_counting() {
+        let clock = SimClock::new().with_auto_advance(true);
+        let topo = TopologyKind::ThreeByTwo.spec();
+        let cfg = ClusterSimConfig {
+            auto_advance_clock: true,
+            disk_perf: None,
+            buggify_prob: 0.0,
+        };
+        let site_a = Arc::new(SimCluster::new_with_shared_clock(
+            topo,
+            91,
+            clock.clone(),
+            cfg.clone(),
+        ));
+        let site_b = Arc::new(SimCluster::new_with_shared_clock(
+            topo,
+            92,
+            clock.clone(),
+            cfg,
+        ));
+        let mut remote_tiers = BTreeMap::new();
+        remote_tiers.insert(
+            "COLD".to_string(),
+            SimRemoteTier::new("COLD", SimRng::from_seed(93)),
+        );
+        let probes = ProbeRegistry::new();
+        let pacing = SimPacingController::new(
+            clock.clone(),
+            SimScannerSpeed::Fast,
+            true,
+            None,
+            SimWorkloadAdmission::default(),
+        );
+        let mut scanner = SimDataScanner::new(
+            Arc::clone(&site_a),
+            site_b,
+            BTreeMap::new(),
+            remote_tiers,
+            clock.clone(),
+            SimRng::from_seed(94),
+            pacing,
+            probes,
+        );
+        scanner.ilm_rules.insert(
+            "bkt".to_string(),
+            vec![IlmRule {
+                id: "to-cold".to_string(),
+                prefix: "arch/".to_string(),
+                required_tags: BTreeMap::new(),
+                expire_after_secs: None,
+                transition_after_secs: Some(5),
+                transition_tier: Some("COLD".to_string()),
+                min_size_bytes: None,
+            }],
+        );
+        let obj = scanner
+            .fg_put_object(
+                false,
+                "bkt",
+                "arch/doomed",
+                b"payload-for-cold-transition",
+                BTreeMap::new(),
+                None,
+                0,
+                false,
+            )
+            .await
+            .expect("seed");
+        // Corrupt parity + 1 = 4 shards on 3x2.
+        for (node_id, drive_idx, _) in site_a.drive_slots().into_iter().take(4) {
+            assert!(site_a.inject_object_bitrot(
+                &node_id,
+                drive_idx,
+                "bkt",
+                &obj.key,
+                &obj.version_id
+            ));
+        }
+        clock.advance(Duration::from_secs(10));
+        let mut trace = Vec::new();
+        scanner.run_cycle(&mut trace).await;
+        assert_eq!(scanner.summary.unrecoverable_quarantined, 1);
+        assert_eq!(scanner.summary.sources["bitrot"].failed, 1);
+
+        // A second cycle skips the quarantined object without incrementing quarantine/failure counts.
+        scanner.run_cycle(&mut trace).await;
+        assert_eq!(scanner.summary.unrecoverable_quarantined, 1);
+        assert_eq!(scanner.summary.sources["bitrot"].failed, 1);
+        assert_eq!(scanner.summary.sources["bitrot"].skipped, 1);
     }
 
     #[tokio::test]

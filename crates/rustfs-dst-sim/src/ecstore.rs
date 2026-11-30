@@ -1024,6 +1024,7 @@ impl SimCluster {
                     .bg_window_peak_bytes_per_sec
                     .max(m.bg_window_peak_bytes_per_sec);
                 agg.fg_queue_wait_ns_total += m.fg_queue_wait_ns_total;
+                agg.busy_ns_total += m.busy_ns_total;
                 for (k, v) in m.ops_by_class {
                     *agg.ops_by_class.entry(k).or_insert(0) += v;
                 }
@@ -1162,7 +1163,7 @@ impl SimCluster {
     }
 
     /// Heal all network partitions, restart all downed nodes, bring all drives
-    /// online, and reset clock skews.
+    /// online, clear gray slowdowns and ENOSPC quotas, and reset clock skews.
     pub fn heal_infrastructure(&self) {
         self.network.heal_all();
         self.clock.clear_faults();
@@ -1170,6 +1171,8 @@ impl SimCluster {
             self.network.set_node_down(node_id, false);
             for disk in &env.disks {
                 disk.set_offline(false);
+                disk.set_gray_slowdown(1);
+                disk.set_capacity_bytes(None);
             }
         }
     }
@@ -1682,6 +1685,63 @@ impl SimCluster {
         Err(StoreError::NotFound(format!("{bucket}/{key}")))
     }
 
+    /// Inspect the canonical committed `XlMeta` for `(bucket, key)` across read quorum,
+    /// returning `Ok(Some(meta))` for both live objects and committed delete markers,
+    /// or `Ok(None)` when absent or only uncommitted `< write_quorum` orphans exist.
+    pub async fn inspect_object_state(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Option<XlMeta>, StoreError> {
+        let (responded, found) = self.read_all_metas(via_node, bucket, key, false).await;
+        if responded < self.topology.read_quorum {
+            return Err(StoreError::ReadQuorumNotMet {
+                healthy: responded,
+                required: self.topology.read_quorum,
+            });
+        }
+        if found.is_empty() {
+            return Ok(None);
+        }
+        let unreachable = self.topology.total_drives.saturating_sub(responded);
+        let mut by_gen: BTreeMap<u64, Vec<&ShardReadEntry>> = BTreeMap::new();
+        for entry in &found {
+            by_gen.entry(entry.1.generation).or_default().push(entry);
+        }
+        let mut skipped_higher_votes = 0usize;
+        for (_gen, entries) in by_gen.into_iter().rev() {
+            let canonical = &entries[0].1;
+            let votes = entries.len();
+            let max_possible = votes + skipped_higher_votes + unreachable;
+            if max_possible < self.topology.write_quorum {
+                skipped_higher_votes += votes;
+                continue;
+            }
+            if canonical.is_delete_marker {
+                if votes + skipped_higher_votes >= self.topology.write_quorum {
+                    return Ok(Some(canonical.clone()));
+                }
+                return Err(StoreError::ReadQuorumNotMet {
+                    healthy: votes,
+                    required: self.topology.write_quorum,
+                });
+            }
+            if votes >= self.topology.read_quorum {
+                return Ok(Some(canonical.clone()));
+            }
+            if votes + unreachable < self.topology.read_quorum {
+                skipped_higher_votes += votes;
+                continue;
+            }
+            return Err(StoreError::ReadQuorumNotMet {
+                healthy: votes,
+                required: self.topology.read_quorum,
+            });
+        }
+        Ok(None)
+    }
+
     /// Metadata HEAD. Does not reconstruct shard bytes.
     pub async fn head_object(
         &self,
@@ -2086,6 +2146,17 @@ impl SimCluster {
         bucket: &str,
         key: &str,
     ) -> Result<usize, StoreError> {
+        self.heal_object_inner(via_node, bucket, key, None).await
+    }
+
+    async fn heal_object_inner(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+        mut lease_ctx: Option<(&QuorumLockClient, &mut crate::lock::DistributedLease, u64)>,
+    ) -> Result<usize, StoreError> {
+        let mut last_renewed = self.clock.now_instant();
         let (responded, found) = self.read_all_metas(via_node, bucket, key, true).await;
         if found.is_empty() {
             return Ok(0);
@@ -2143,10 +2214,11 @@ impl SimCluster {
             // (`healthy + unreachable >= min_needed`).
             if votes >= self.topology.write_quorum {
                 if healthy_by_slot.len() + unreachable < min_needed {
+                    let reachable_slots = self.topology.total_drives.saturating_sub(unreachable);
                     return Err(StoreError::UnrecoverableBitrot {
                         healthy: healthy_by_slot.len(),
                         required: min_needed,
-                        corrupted: votes.saturating_sub(healthy_by_slot.len()),
+                        corrupted: reachable_slots.saturating_sub(healthy_by_slot.len()),
                     });
                 }
                 return Err(StoreError::ReadQuorumNotMet {
@@ -2196,6 +2268,19 @@ impl SimCluster {
             if healthy_by_slot.contains_key(&global_idx) {
                 continue;
             }
+            if let Some((lock_client, lease, lease_ms)) = lease_ctx.as_mut() {
+                let elapsed = self
+                    .clock
+                    .now_instant()
+                    .saturating_duration_since(last_renewed);
+                if elapsed >= std::time::Duration::from_millis(*lease_ms / 2) {
+                    **lease = lock_client
+                        .acquire(&lease.resource, &lease.owner, *lease_ms, false)
+                        .await
+                        .map_err(|e| StoreError::LockUnavailable(e.to_string()))?;
+                    last_renewed = self.clock.now_instant();
+                }
+            }
             let (shard_bytes, shard_sha256) = if canonical.is_delete_marker {
                 (Vec::new(), String::new())
             } else {
@@ -2235,22 +2320,62 @@ impl SimCluster {
         Ok(healed_count)
     }
 
+    /// Lock-free deep scrub followed by lock-guarded repair only when drift, missing
+    /// shards, orphans, or bitrot are detected — matching production scanner behavior
+    /// so healthy scrubs never block concurrent foreground `PUT`/`DELETE` writers.
+    pub async fn scrub_and_heal_object(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+    ) -> Result<usize, StoreError> {
+        let (responded, found) = self.read_all_metas(via_node, bucket, key, true).await;
+        if found.is_empty() {
+            return Ok(0);
+        }
+        if responded == self.topology.total_drives && found.len() == self.topology.total_drives {
+            let gen0 = found[0].1.generation;
+            let del0 = found[0].1.is_delete_marker;
+            let all_healthy = found.iter().all(|(_, meta, maybe_bytes)| {
+                meta.generation == gen0
+                    && meta.is_delete_marker == del0
+                    && (del0
+                        || maybe_bytes
+                            .as_ref()
+                            .is_some_and(|b| sha256_hex(b) == meta.shard_sha256))
+            });
+            if all_healthy {
+                return Ok(0);
+            }
+        }
+        self.heal_object_locked(via_node, bucket, key).await
+    }
+
     /// Distributed-lock-guarded heal preventing races with concurrent foreground
-    /// PUT/DELETE mutations on `(bucket, key)`.
+    /// PUT/DELETE mutations on `(bucket, key)`, with automatic monotonic lease
+    /// renewal across gray-slow drive repairs.
     pub async fn heal_object_locked(
         &self,
         via_node: &str,
         bucket: &str,
         key: &str,
     ) -> Result<usize, StoreError> {
+        const HEAL_LEASE_MS: u64 = 5_000;
         let resource = format!("{bucket}/{key}");
         let lock_client = self.lock_client(via_node);
         let owner = format!("heal-{via_node}-{}", self.rng.gen_uuid_v4());
-        let lease = lock_client
-            .acquire(&resource, &owner, 3_000, false)
+        let mut lease = lock_client
+            .acquire(&resource, &owner, HEAL_LEASE_MS, false)
             .await
             .map_err(|e| StoreError::LockUnavailable(e.to_string()))?;
-        let res = self.heal_object(via_node, bucket, key).await;
+        let res = self
+            .heal_object_inner(
+                via_node,
+                bucket,
+                key,
+                Some((&lock_client, &mut lease, HEAL_LEASE_MS)),
+            )
+            .await;
         lock_client.release(&lease).await;
         res
     }
@@ -2723,6 +2848,70 @@ mod tests {
                 })
             ),
             "expected UnrecoverableBitrot for committed unrecoverable object, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn heal_object_locked_enforces_lock_contention_and_renews_lease_under_slowdown() {
+        let cfg = ClusterSimConfig {
+            auto_advance_clock: true,
+            disk_perf: Some(DiskPerfConfig::hdd_default()),
+            buggify_prob: 0.0,
+        };
+        let cluster = SimCluster::new_with_config(TopologyKind::ThreeByTwo.spec(), 37, cfg);
+        let put = cluster
+            .put_object(
+                "n1",
+                "bkt",
+                "locked-obj",
+                b"important-payload",
+                PutConditions::default(),
+            )
+            .await
+            .expect("put");
+
+        // Contention check: holding an active foreground lock on `bkt/locked-obj` MUST
+        // reject `heal_object_locked` with `StoreError::LockUnavailable`.
+        let fg_lock = cluster.lock_client("n1");
+        let held = fg_lock
+            .acquire("bkt/locked-obj", "fg-writer", 10_000, false)
+            .await
+            .expect("fg lock");
+        let contended = cluster.heal_object_locked("n2", "bkt", "locked-obj").await;
+        assert!(
+            matches!(contended, Err(StoreError::LockUnavailable(_))),
+            "expected LockUnavailable while lock held, got {contended:?}"
+        );
+        fg_lock.release(&held).await;
+
+        // Wipe 2 drives and apply heavy 40x gray slowdown so repair spans > 2.5s virtual time,
+        // exercising automatic lease renewal inside `heal_object_locked`.
+        cluster.wipe_drive("n2", 0);
+        cluster.wipe_drive("n3", 0);
+        cluster.set_drive_gray_slowdown("n2", 0, 40);
+        cluster.set_drive_gray_slowdown("n3", 0, 40);
+        let healed = cluster
+            .heal_object_locked("n1", "bkt", "locked-obj")
+            .await
+            .expect("heal with lease renewal");
+        assert_eq!(healed, 2);
+
+        // Also verify wiped drives + bitrot past parity reports total missing/corrupted > 0.
+        cluster.wipe_drive("n2", 0);
+        cluster.wipe_drive("n3", 0);
+        assert!(cluster.inject_object_bitrot("n1", 0, "bkt", "locked-obj", &put.version_id));
+        assert!(cluster.inject_object_bitrot("n1", 1, "bkt", "locked-obj", &put.version_id));
+        let unrec = cluster.heal_object_locked("n1", "bkt", "locked-obj").await;
+        assert!(
+            matches!(
+                unrec,
+                Err(StoreError::UnrecoverableBitrot {
+                    healthy: 2,
+                    required: 3,
+                    corrupted: 4
+                })
+            ),
+            "expected corrupted=4 (2 wiped + 2 bitrot), got {unrec:?}"
         );
     }
 }

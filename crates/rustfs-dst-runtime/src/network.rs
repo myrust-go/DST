@@ -469,4 +469,43 @@ mod tests {
             "unapplied handler error falsely reported as ReplyDroppedAfterApply: {res:?}"
         );
     }
+
+    struct EchoHandler;
+
+    #[async_trait]
+    impl RpcHandler for EchoHandler {
+        async fn handle(&self, _from: &str, req: RpcFrame) -> Result<RpcFrame, NetError> {
+            Ok(req)
+        }
+    }
+
+    #[tokio::test]
+    async fn set_link_bandwidth_adds_deterministic_serialization_delay_and_tracks_bytes() {
+        let clock = SimClock::new().with_auto_advance(true);
+        let net = SimNetwork::new(clock.clone(), SimRng::from_seed(19));
+        net.register("n2", Arc::new(EchoHandler));
+        // 10_000 bytes/sec -> 2_500-byte payload takes exactly 250ms of virtual wire time.
+        net.set_link_bandwidth("n1", "n2", 10_000);
+
+        let payload = vec![0x5Au8; 2_500];
+        net.call("n1", "n2", RpcFrame::new("repl.Sync", payload))
+            .await
+            .expect("bandwidth-capped RPC should succeed");
+        assert_eq!(clock.global_instant().as_millis(), 250);
+        assert_eq!(
+            net.bytes_sent_snapshot().get("repl.Sync").copied(),
+            Some(2_500)
+        );
+
+        // Clearing bandwidth cap (0) restores zero serialization delay.
+        net.set_link_bandwidth("n1", "n2", 0);
+        net.call("n1", "n2", RpcFrame::new("repl.Sync", vec![0u8; 2_500]))
+            .await
+            .expect("uncapped RPC should succeed");
+        assert_eq!(clock.global_instant().as_millis(), 250);
+        assert_eq!(
+            net.bytes_sent_snapshot().get("repl.Sync").copied(),
+            Some(5_000)
+        );
+    }
 }

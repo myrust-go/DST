@@ -26,11 +26,12 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::Notify;
 
 /// Workload traffic class scoped via [`with_io_class`] so [`SimDiskIo`] can
 /// account foreground vs. background I/O contention without altering [`DiskIo`].
@@ -154,6 +155,7 @@ pub struct DiskIoMetrics {
     pub bg_window_peak_iops: u64,
     pub bg_window_peak_bytes_per_sec: u64,
     pub fg_queue_wait_ns_total: u64,
+    pub busy_ns_total: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -404,10 +406,16 @@ struct SimDiskInner {
     crash_count: u64,
     /// Optional virtual performance & queue-contention profile.
     perf: Option<DiskPerfConfig>,
-    /// Virtual nanosecond instant when the simulated drive head becomes free.
-    next_free_ns: u64,
-    /// Virtual nanosecond instant through which foreground priority work is reserved.
-    fg_reserved_until_ns: u64,
+    /// True while a single physical I/O operation occupies the simulated drive head.
+    head_busy: bool,
+    /// Virtual nanosecond instant when the currently active physical I/O finishes.
+    head_busy_until_ns: u64,
+    /// Monotonic ticket allocator for deterministic FIFO ordering within priority classes.
+    next_ticket: u64,
+    /// Waiting foreground I/O requests `(ticket, notify)`.
+    fg_waiters: VecDeque<(u64, Arc<Notify>)>,
+    /// Waiting background (or unprioritized) I/O requests `(ticket, notify)`.
+    bg_waiters: VecDeque<(u64, Arc<Notify>)>,
     /// Per-virtual-second background `(ops, bytes)` buckets for sliding peak tracking.
     bg_sec_buckets: BTreeMap<u64, (u64, u64)>,
     /// Collected deterministic latency & I/O class metrics.
@@ -427,11 +435,43 @@ impl SimDiskInner {
             faults: DiskFaultConfig::default(),
             crash_count: 0,
             perf: None,
-            next_free_ns: 0,
-            fg_reserved_until_ns: 0,
+            head_busy: false,
+            head_busy_until_ns: 0,
+            next_ticket: 1,
+            fg_waiters: VecDeque::new(),
+            bg_waiters: VecDeque::new(),
             bg_sec_buckets: BTreeMap::new(),
             metrics: DiskIoMetrics::default(),
         }
+    }
+
+    fn wake_next_waiter(&self) {
+        if let Some((_, notify)) = self.fg_waiters.front().or_else(|| self.bg_waiters.front()) {
+            notify.notify_one();
+        }
+    }
+
+    fn check_can_ensure_dir(&self, path: &str) -> Result<(), DiskError> {
+        let mut id = self.root;
+        if path.is_empty() {
+            return Ok(());
+        }
+        for part in path.split('/') {
+            if let Some(child) = self
+                .inodes
+                .get(&id)
+                .and_then(|inode| inode.volatile_children.get(part))
+                .copied()
+            {
+                if !self.inodes.get(&child).is_some_and(|inode| inode.is_dir) {
+                    return Err(DiskError::AlreadyExists(path.to_string()));
+                }
+                id = child;
+            } else {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn alloc(&mut self, is_dir: bool) -> u64 {
@@ -606,6 +646,67 @@ impl SimDiskInner {
     }
 }
 
+fn compute_service_ns(perf: &DiskPerfConfig, kind: DiskOpKind, bytes: u64) -> u64 {
+    let base_us = match kind {
+        DiskOpKind::Read => perf.base_read_latency_us,
+        DiskOpKind::Write => perf.base_write_latency_us,
+        DiskOpKind::Fsync => perf.base_fsync_latency_us,
+        DiskOpKind::List => perf.base_list_latency_us,
+        DiskOpKind::Meta => perf.base_read_latency_us / 2,
+    };
+    let xfer_ns = if bytes > 0 && perf.max_bytes_per_sec > 0 {
+        (u128::from(bytes) * 1_000_000_000u128 / u128::from(perf.max_bytes_per_sec))
+            .min(u128::from(u64::MAX)) as u64
+    } else {
+        0
+    };
+    let iops_ns = 1_000_000_000u64.checked_div(perf.max_iops).unwrap_or(0);
+    let slowdown = u64::from(perf.gray_slowdown_factor.max(1));
+    base_us
+        .saturating_mul(1_000)
+        .saturating_add(xfer_ns)
+        .max(iops_ns)
+        .saturating_mul(slowdown)
+}
+
+struct QueueTicketGuard {
+    inner: Arc<Mutex<SimDiskInner>>,
+    ticket: u64,
+    in_fg_queue: bool,
+    claimed: bool,
+}
+
+impl Drop for QueueTicketGuard {
+    fn drop(&mut self) {
+        if self.claimed {
+            return;
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            if self.in_fg_queue {
+                inner.fg_waiters.retain(|(t, _)| *t != self.ticket);
+            } else {
+                inner.bg_waiters.retain(|(t, _)| *t != self.ticket);
+            }
+            if !inner.head_busy {
+                inner.wake_next_waiter();
+            }
+        }
+    }
+}
+
+struct HeadBusyGuard {
+    inner: Arc<Mutex<SimDiskInner>>,
+}
+
+impl Drop for HeadBusyGuard {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.head_busy = false;
+            inner.wake_next_waiter();
+        }
+    }
+}
+
 fn split_parent(path: &str) -> (&str, &str) {
     match path.rfind('/') {
         Some(idx) => (&path[..idx], &path[idx + 1..]),
@@ -682,124 +783,166 @@ impl SimDiskIo {
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.metrics = DiskIoMetrics::default();
         inner.bg_sec_buckets.clear();
-        if let Some(clock) = &self.clock {
-            let now = clock.now_instant().0;
-            inner.next_free_ns = now;
-            inner.fg_reserved_until_ns = now;
-        } else {
-            inner.next_free_ns = 0;
-            inner.fg_reserved_until_ns = 0;
+        if !inner.head_busy {
+            inner.head_busy_until_ns = self.clock.as_ref().map(|c| c.now_instant().0).unwrap_or(0);
         }
     }
 
-    /// Model virtual drive service time + queue contention against `self.clock`.
+    /// Model non-preemptive single-server physical drive service time + priority queue
+    /// contention against `self.clock`. Guarantees `<= 100%` physical drive utilization:
+    /// at most one I/O occupies the drive head at any virtual nanosecond, foreground
+    /// waiters jump ahead of queued background waiters, and an arriving foreground op
+    /// waits for the exact residual service time of the single in-flight op (if any).
     /// No-op when `clock` or `perf` is `None` (preserves 0ns legacy behavior).
     async fn simulate_io(&self, kind: DiskOpKind, bytes: u64) {
         let Some(clock) = &self.clock else {
             return;
         };
-        let now_ns = clock.now_instant().0;
+        let arrival_ns = clock.now_instant().0;
         let class = current_io_class();
-        let wait_and_service_ns = {
+
+        let (ticket, in_fg_queue, notify) = {
             let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
-            let Some(perf) = inner.perf.clone() else {
+            let Some(perf) = inner.perf.as_ref() else {
                 return;
             };
-            let base_us = match kind {
-                DiskOpKind::Read => perf.base_read_latency_us,
-                DiskOpKind::Write => perf.base_write_latency_us,
-                DiskOpKind::Fsync => perf.base_fsync_latency_us,
-                DiskOpKind::List => perf.base_list_latency_us,
-                DiskOpKind::Meta => perf.base_read_latency_us / 2,
-            };
-            let xfer_ns = if bytes > 0 && perf.max_bytes_per_sec > 0 {
-                (u128::from(bytes) * 1_000_000_000u128 / u128::from(perf.max_bytes_per_sec))
-                    .min(u128::from(u64::MAX)) as u64
+            let in_fg = perf.fg_priority_queue && class.is_foreground();
+            let ticket = inner.next_ticket;
+            inner.next_ticket += 1;
+            let notify = Arc::new(Notify::new());
+            if in_fg {
+                inner.fg_waiters.push_back((ticket, Arc::clone(&notify)));
             } else {
-                0
-            };
-            let iops_ns = 1_000_000_000u64.checked_div(perf.max_iops).unwrap_or(0);
-            let slowdown = u64::from(perf.gray_slowdown_factor.max(1));
-            let service_ns = base_us
-                .saturating_mul(1_000)
-                .saturating_add(xfer_ns)
-                .max(iops_ns)
-                .saturating_mul(slowdown);
+                inner.bg_waiters.push_back((ticket, Arc::clone(&notify)));
+            }
+            (ticket, in_fg, notify)
+        };
 
-            let (start_ns, finish_ns) = if perf.fg_priority_queue && class.is_foreground() {
-                // Foreground requests preempt queued background work behind at most
-                // the residual portion of a single in-flight physical I/O on the head.
-                let head = inner.next_free_ns.max(now_ns);
-                let unpreemptible_tail = head.min(now_ns.saturating_add(service_ns / 4));
-                let start = inner
-                    .fg_reserved_until_ns
-                    .max(unpreemptible_tail)
-                    .max(now_ns);
-                let finish = start.saturating_add(service_ns);
-                inner.fg_reserved_until_ns = finish;
-                if finish > inner.next_free_ns {
-                    inner.next_free_ns = finish;
-                }
-                (start, finish)
-            } else {
-                // Both unprioritized foreground ops and background ops serialize on
-                // the shared drive queue head, so unthrottled background floods build
-                // queue depth and inflate foreground tail latency.
-                let start = inner
-                    .next_free_ns
-                    .max(inner.fg_reserved_until_ns)
-                    .max(now_ns);
-                let finish = start.saturating_add(service_ns);
-                inner.next_free_ns = finish;
-                (start, finish)
-            };
+        let mut ticket_guard = QueueTicketGuard {
+            inner: Arc::clone(&self.inner),
+            ticket,
+            in_fg_queue,
+            claimed: false,
+        };
 
-            let total_ns = finish_ns.saturating_sub(now_ns);
-            let queue_wait_ns = start_ns.saturating_sub(now_ns);
-
-            *inner
-                .metrics
-                .ops_by_class
-                .entry(class.as_str().to_string())
-                .or_insert(0) += 1;
-            *inner
-                .metrics
-                .bytes_by_class
-                .entry(class.as_str().to_string())
-                .or_insert(0) += bytes;
-            if class.is_foreground() {
-                inner.metrics.fg_ops_total += 1;
-                inner.metrics.fg_bytes_total += bytes;
-                inner.metrics.fg_queue_wait_ns_total = inner
-                    .metrics
-                    .fg_queue_wait_ns_total
-                    .saturating_add(queue_wait_ns);
-                match class {
-                    IoClass::ForegroundRead => inner.metrics.fg_read_latencies_ns.push(total_ns),
-                    IoClass::ForegroundWrite => inner.metrics.fg_write_latencies_ns.push(total_ns),
-                    _ => {}
-                }
-            } else {
-                inner.metrics.bg_ops_total += 1;
-                inner.metrics.bg_bytes_total += bytes;
-                let sec = start_ns / 1_000_000_000;
-                let (sec_ops, sec_bytes) = {
-                    let entry = inner.bg_sec_buckets.entry(sec).or_insert((0, 0));
-                    entry.0 += 1;
-                    entry.1 += bytes;
-                    (entry.0, entry.1)
-                };
-                if sec_ops > inner.metrics.bg_window_peak_iops {
-                    inner.metrics.bg_window_peak_iops = sec_ops;
-                }
-                if sec_bytes > inner.metrics.bg_window_peak_bytes_per_sec {
-                    inner.metrics.bg_window_peak_bytes_per_sec = sec_bytes;
+        let sleep_ns = loop {
+            if !class.is_foreground() {
+                let fg_prio = self
+                    .inner
+                    .lock()
+                    .expect("SimDiskIo lock poisoned")
+                    .perf
+                    .as_ref()
+                    .is_some_and(|p| p.fg_priority_queue);
+                if fg_prio {
+                    // Allow any foreground task completing an I/O step on this same
+                    // virtual tick (including across 2-phase JoinSet hops) to enqueue
+                    // its next step ahead of background work.
+                    for _ in 0..4 {
+                        tokio::task::yield_now().await;
+                    }
                 }
             }
-            total_ns
+
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+                let Some(perf) = inner.perf.clone() else {
+                    ticket_guard.claimed = true;
+                    if in_fg_queue {
+                        inner.fg_waiters.retain(|(t, _)| *t != ticket);
+                    } else {
+                        inner.bg_waiters.retain(|(t, _)| *t != ticket);
+                    }
+                    inner.wake_next_waiter();
+                    return;
+                };
+
+                let my_turn = !inner.head_busy
+                    && if in_fg_queue {
+                        inner.fg_waiters.front().is_some_and(|(t, _)| *t == ticket)
+                    } else {
+                        inner.fg_waiters.is_empty()
+                            && inner.bg_waiters.front().is_some_and(|(t, _)| *t == ticket)
+                    };
+
+                if my_turn {
+                    if in_fg_queue {
+                        inner.fg_waiters.pop_front();
+                    } else {
+                        inner.bg_waiters.pop_front();
+                    }
+                    ticket_guard.claimed = true;
+
+                    let now_ns = clock.now_instant().0;
+                    let start_ns = now_ns.max(inner.head_busy_until_ns);
+                    let service_ns = compute_service_ns(&perf, kind, bytes);
+                    let finish_ns = start_ns.saturating_add(service_ns);
+                    inner.head_busy = true;
+                    inner.head_busy_until_ns = finish_ns;
+
+                    let total_ns = finish_ns.saturating_sub(arrival_ns);
+                    let queue_wait_ns = start_ns.saturating_sub(arrival_ns);
+                    inner.metrics.busy_ns_total =
+                        inner.metrics.busy_ns_total.saturating_add(service_ns);
+
+                    *inner
+                        .metrics
+                        .ops_by_class
+                        .entry(class.as_str().to_string())
+                        .or_insert(0) += 1;
+                    *inner
+                        .metrics
+                        .bytes_by_class
+                        .entry(class.as_str().to_string())
+                        .or_insert(0) += bytes;
+                    if class.is_foreground() {
+                        inner.metrics.fg_ops_total += 1;
+                        inner.metrics.fg_bytes_total += bytes;
+                        inner.metrics.fg_queue_wait_ns_total = inner
+                            .metrics
+                            .fg_queue_wait_ns_total
+                            .saturating_add(queue_wait_ns);
+                        match class {
+                            IoClass::ForegroundRead => {
+                                inner.metrics.fg_read_latencies_ns.push(total_ns);
+                            }
+                            IoClass::ForegroundWrite => {
+                                inner.metrics.fg_write_latencies_ns.push(total_ns);
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        inner.metrics.bg_ops_total += 1;
+                        inner.metrics.bg_bytes_total += bytes;
+                        let sec = start_ns / 1_000_000_000;
+                        let (sec_ops, sec_bytes) = {
+                            let entry = inner.bg_sec_buckets.entry(sec).or_insert((0, 0));
+                            entry.0 += 1;
+                            entry.1 += bytes;
+                            (entry.0, entry.1)
+                        };
+                        if sec_ops > inner.metrics.bg_window_peak_iops {
+                            inner.metrics.bg_window_peak_iops = sec_ops;
+                        }
+                        if sec_bytes > inner.metrics.bg_window_peak_bytes_per_sec {
+                            inner.metrics.bg_window_peak_bytes_per_sec = sec_bytes;
+                        }
+                    }
+
+                    break finish_ns.saturating_sub(now_ns);
+                }
+            }
+            notified.await;
         };
-        if wait_and_service_ns > 0 {
-            clock.sleep(Duration::from_nanos(wait_and_service_ns)).await;
+
+        let _head_guard = HeadBusyGuard {
+            inner: Arc::clone(&self.inner),
+        };
+        if sleep_ns > 0 {
+            clock.sleep(Duration::from_nanos(sleep_ns)).await;
         }
     }
 
@@ -931,16 +1074,22 @@ impl SimDiskIo {
         let faults = inner.faults.clone();
         let crash_count = inner.crash_count;
         let perf = inner.perf.clone();
-        let next_free_ns = inner.next_free_ns;
-        let fg_reserved_until_ns = inner.fg_reserved_until_ns;
+        let head_busy = inner.head_busy;
+        let head_busy_until_ns = inner.head_busy_until_ns;
+        let next_ticket = inner.next_ticket;
+        let fg_waiters = std::mem::take(&mut inner.fg_waiters);
+        let bg_waiters = std::mem::take(&mut inner.bg_waiters);
         let metrics = inner.metrics.clone();
         let bg_sec_buckets = inner.bg_sec_buckets.clone();
         *inner = SimDiskInner::empty(id);
         inner.faults = faults;
         inner.crash_count = crash_count;
         inner.perf = perf;
-        inner.next_free_ns = next_free_ns;
-        inner.fg_reserved_until_ns = fg_reserved_until_ns;
+        inner.head_busy = head_busy;
+        inner.head_busy_until_ns = head_busy_until_ns;
+        inner.next_ticket = next_ticket;
+        inner.fg_waiters = fg_waiters;
+        inner.bg_waiters = bg_waiters;
         inner.metrics = metrics;
         inner.bg_sec_buckets = bg_sec_buckets;
     }
@@ -1000,6 +1149,11 @@ fn normalize_path(raw: &str) -> Result<String, DiskError> {
 impl DiskIo for SimDiskIo {
     async fn create_dir_all(&self, path: &str) -> Result<(), DiskError> {
         let norm = normalize_path(path)?;
+        {
+            let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+            inner.ensure_online()?;
+            inner.check_can_ensure_dir(&norm)?;
+        }
         self.simulate_io(DiskOpKind::Meta, 0).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.ensure_online()?;
@@ -1013,12 +1167,38 @@ impl DiskIo for SimDiskIo {
             return Err(DiskError::InvalidPath(path.to_string()));
         }
         let len = data.len() as u64;
+        {
+            let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+            inner.ensure_online()?;
+            if self.rng.gen_bool(inner.faults.write_error_prob) {
+                return Err(DiskError::Io("injected write failure".to_string()));
+            }
+            let (parent_path, name) = split_parent(&norm);
+            inner.check_can_ensure_dir(parent_path)?;
+            let existing = inner
+                .lookup(parent_path, false)
+                .and_then(|pid| inner.inodes.get(&pid))
+                .and_then(|inode| inode.volatile_children.get(name))
+                .copied();
+            if let Some(id) = existing
+                && inner.inodes.get(&id).is_some_and(|inode| inode.is_dir)
+            {
+                return Err(DiskError::AlreadyExists(path.to_string()));
+            }
+            if let Some(cap) = inner.faults.capacity_bytes {
+                let old_len = existing
+                    .and_then(|id| inner.inodes.get(&id))
+                    .map(|inode| inode.volatile_data.len() as u64)
+                    .unwrap_or(0);
+                let projected = inner.total_volatile_bytes().saturating_sub(old_len) + len;
+                if projected > cap {
+                    return Err(DiskError::NoSpace);
+                }
+            }
+        }
         self.simulate_io(DiskOpKind::Write, len).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.ensure_online()?;
-        if self.rng.gen_bool(inner.faults.write_error_prob) {
-            return Err(DiskError::Io("injected write failure".to_string()));
-        }
         let (parent_path, name) = split_parent(&norm);
         let parent_id = inner.ensure_volatile_dir(parent_path)?;
         let existing = inner
@@ -1036,7 +1216,7 @@ impl DiskIo for SimDiskIo {
                 .and_then(|id| inner.inodes.get(&id))
                 .map(|inode| inode.volatile_data.len() as u64)
                 .unwrap_or(0);
-            let projected = inner.total_volatile_bytes() - old_len + data.len() as u64;
+            let projected = inner.total_volatile_bytes().saturating_sub(old_len) + len;
             if projected > cap {
                 return Err(DiskError::NoSpace);
             }
@@ -1086,6 +1266,10 @@ impl DiskIo for SimDiskIo {
             (data, len)
         };
         self.simulate_io(DiskOpKind::Read, len).await;
+        self.inner
+            .lock()
+            .expect("SimDiskIo lock poisoned")
+            .ensure_online()?;
         Ok(result)
     }
 
@@ -1095,12 +1279,27 @@ impl DiskIo for SimDiskIo {
         if src.is_empty() || dst.is_empty() {
             return Err(DiskError::InvalidPath(from.to_string()));
         }
+        {
+            let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+            inner.ensure_online()?;
+            if self.rng.gen_bool(inner.faults.write_error_prob) {
+                return Err(DiskError::Io("injected rename failure".to_string()));
+            }
+            let (src_parent, src_name) = split_parent(&src);
+            let src_parent_id = inner
+                .lookup(src_parent, false)
+                .ok_or_else(|| DiskError::NotFound(from.to_string()))?;
+            let _ = inner
+                .inodes
+                .get(&src_parent_id)
+                .and_then(|inode| inode.volatile_children.get(src_name))
+                .ok_or_else(|| DiskError::NotFound(from.to_string()))?;
+            let (dst_parent, _) = split_parent(&dst);
+            inner.check_can_ensure_dir(dst_parent)?;
+        }
         self.simulate_io(DiskOpKind::Meta, 0).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.ensure_online()?;
-        if self.rng.gen_bool(inner.faults.write_error_prob) {
-            return Err(DiskError::Io("injected rename failure".to_string()));
-        }
         let (src_parent, src_name) = split_parent(&src);
         let src_parent_id = inner
             .lookup(src_parent, false)
@@ -1130,6 +1329,23 @@ impl DiskIo for SimDiskIo {
 
     async fn remove_file(&self, path: &str) -> Result<(), DiskError> {
         let norm = normalize_path(path)?;
+        {
+            let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+            inner.ensure_online()?;
+            let (parent, name) = split_parent(&norm);
+            let parent_id = inner
+                .lookup(parent, false)
+                .ok_or_else(|| DiskError::NotFound(path.to_string()))?;
+            let child = inner
+                .inodes
+                .get(&parent_id)
+                .and_then(|inode| inode.volatile_children.get(name))
+                .copied()
+                .ok_or_else(|| DiskError::NotFound(path.to_string()))?;
+            if inner.inodes.get(&child).is_some_and(|inode| inode.is_dir) {
+                return Err(DiskError::InvalidPath(path.to_string()));
+            }
+        }
         self.simulate_io(DiskOpKind::Meta, 0).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.ensure_online()?;
@@ -1157,6 +1373,10 @@ impl DiskIo for SimDiskIo {
 
     async fn remove_dir_all(&self, path: &str) -> Result<(), DiskError> {
         let norm = normalize_path(path)?;
+        self.inner
+            .lock()
+            .expect("SimDiskIo lock poisoned")
+            .ensure_online()?;
         self.simulate_io(DiskOpKind::Meta, 0).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.ensure_online()?;
@@ -1182,6 +1402,16 @@ impl DiskIo for SimDiskIo {
 
     async fn fsync_file(&self, path: &str) -> Result<(), DiskError> {
         let norm = normalize_path(path)?;
+        {
+            let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+            inner.ensure_online()?;
+            let id = inner
+                .lookup(&norm, false)
+                .ok_or_else(|| DiskError::NotFound(path.to_string()))?;
+            if inner.inodes.get(&id).is_some_and(|inode| inode.is_dir) {
+                return Err(DiskError::InvalidPath(path.to_string()));
+            }
+        }
         self.simulate_io(DiskOpKind::Fsync, 0).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.ensure_online()?;
@@ -1198,6 +1428,16 @@ impl DiskIo for SimDiskIo {
 
     async fn fsync_dir(&self, path: &str) -> Result<(), DiskError> {
         let norm = normalize_path(path)?;
+        {
+            let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+            inner.ensure_online()?;
+            let id = inner
+                .lookup(&norm, false)
+                .ok_or_else(|| DiskError::NotFound(path.to_string()))?;
+            if !inner.inodes.get(&id).is_some_and(|inode| inode.is_dir) {
+                return Err(DiskError::InvalidPath(path.to_string()));
+            }
+        }
         self.simulate_io(DiskOpKind::Fsync, 0).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.ensure_online()?;
@@ -1222,6 +1462,16 @@ impl DiskIo for SimDiskIo {
 
     async fn list_dir(&self, path: &str) -> Result<Vec<String>, DiskError> {
         let norm = normalize_path(path)?;
+        {
+            let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+            inner.ensure_online()?;
+            let id = inner
+                .lookup(&norm, false)
+                .ok_or_else(|| DiskError::NotFound(path.to_string()))?;
+            if !inner.inodes.get(&id).is_some_and(|inode| inode.is_dir) {
+                return Err(DiskError::InvalidPath(path.to_string()));
+            }
+        }
         self.simulate_io(DiskOpKind::List, 0).await;
         let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.ensure_online()?;
@@ -1237,6 +1487,13 @@ impl DiskIo for SimDiskIo {
 
     async fn stat(&self, path: &str) -> Result<FileStat, DiskError> {
         let norm = normalize_path(path)?;
+        {
+            let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+            inner.ensure_online()?;
+            let _ = inner
+                .lookup(&norm, false)
+                .ok_or_else(|| DiskError::NotFound(path.to_string()))?;
+        }
         self.simulate_io(DiskOpKind::Meta, 0).await;
         let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.ensure_online()?;
@@ -1415,5 +1672,177 @@ mod tests {
         assert_eq!(m.fg_write_latencies_ns.len(), 2);
         assert!(m.bg_window_peak_iops >= 1);
         assert_eq!(m.bg_window_peak_bytes_per_sec, 4096);
+    }
+
+    #[tokio::test]
+    async fn fg_priority_queue_preempts_queued_bg_without_exceeding_100_pct_utilization() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let clock = SimClock::new(); // discrete-event mode (auto_advance = false)
+        let mut perf = DiskPerfConfig::hdd_default();
+        perf.base_write_latency_us = 10_000; // 10ms per write
+        perf.base_read_latency_us = 4_000; // 4ms per read
+        perf.max_iops = 1_000; // 1ms floor so base latency dominates
+        perf.fg_priority_queue = true;
+
+        let disk = Arc::new(SimDiskIo::new_with_perf(
+            "hdd-prio",
+            SimRng::from_seed(77),
+            clock.clone(),
+            perf,
+        ));
+
+        // Seed file without perf first so read_file succeeds.
+        disk.set_perf_config(None);
+        disk.write_file("b/hot", Bytes::from_static(b"payload"))
+            .await
+            .unwrap();
+        let mut perf_on = DiskPerfConfig::hdd_default();
+        perf_on.base_write_latency_us = 10_000;
+        perf_on.base_read_latency_us = 4_000;
+        perf_on.max_iops = 1_000;
+        perf_on.fg_priority_queue = true;
+        disk.set_perf_config(Some(perf_on));
+        disk.reset_metrics();
+
+        let completion_log = Arc::new(Mutex::new(Vec::<(&'static str, u64)>::new()));
+        let done = Arc::new(AtomicUsize::new(0));
+
+        // t=0ms: BG1 starts a 10ms write (occupies head [0ms, 10ms)).
+        let d_bg1 = Arc::clone(&disk);
+        let log_bg1 = Arc::clone(&completion_log);
+        let done_bg1 = Arc::clone(&done);
+        let c_bg1 = clock.clone();
+        tokio::spawn(with_io_class(IoClass::ScannerBitrot, async move {
+            d_bg1
+                .write_file("b/bg1", Bytes::from_static(b"bg1"))
+                .await
+                .unwrap();
+            log_bg1
+                .lock()
+                .unwrap()
+                .push(("bg1", c_bg1.global_instant().as_millis()));
+            done_bg1.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // t=1ms: BG2 arrives while BG1 is on the head -> parks in bg_waiters.
+        let d_bg2 = Arc::clone(&disk);
+        let log_bg2 = Arc::clone(&completion_log);
+        let done_bg2 = Arc::clone(&done);
+        let c_bg2 = clock.clone();
+        tokio::spawn(with_io_class(IoClass::ScannerHeal, async move {
+            c_bg2.sleep(Duration::from_millis(1)).await;
+            d_bg2
+                .write_file("b/bg2", Bytes::from_static(b"bg2"))
+                .await
+                .unwrap();
+            log_bg2
+                .lock()
+                .unwrap()
+                .push(("bg2", c_bg2.global_instant().as_millis()));
+            done_bg2.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // t=3ms: FG arrives while BG1 has 7ms residual service time and BG2 is queued.
+        // FG MUST wait the exact 7ms residual of BG1 (start at 10ms, finish at 14ms),
+        // preempting BG2 which MUST be delayed to [14ms, 24ms)!
+        let d_fg = Arc::clone(&disk);
+        let log_fg = Arc::clone(&completion_log);
+        let done_fg = Arc::clone(&done);
+        let c_fg = clock.clone();
+        tokio::spawn(with_io_class(IoClass::ForegroundRead, async move {
+            c_fg.sleep(Duration::from_millis(3)).await;
+            let _ = d_fg.read_file("b/hot").await.unwrap();
+            log_fg
+                .lock()
+                .unwrap()
+                .push(("fg", c_fg.global_instant().as_millis()));
+            done_fg.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        assert!(
+            clock
+                .drive_until(Duration::from_secs(1), || done.load(Ordering::SeqCst) == 3)
+                .await
+        );
+
+        let timeline = completion_log.lock().unwrap().clone();
+        assert_eq!(timeline, vec![("bg1", 10), ("fg", 14), ("bg2", 24)]);
+
+        let m = disk.metrics_snapshot();
+        let total_elapsed_ns = clock.global_instant().0;
+        assert!(
+            (24_000_000..24_001_000).contains(&total_elapsed_ns),
+            "unexpected elapsed={total_elapsed_ns}"
+        );
+        assert!(
+            m.busy_ns_total <= total_elapsed_ns,
+            "drive utilization exceeded 100%: busy={} > elapsed={}",
+            m.busy_ns_total,
+            total_elapsed_ns
+        );
+        assert_eq!(m.busy_ns_total, total_elapsed_ns);
+        assert!(
+            (7_000_000..7_001_000).contains(&m.fg_queue_wait_ns_total),
+            "expected ~7ms residual tail wait, got {}",
+            m.fg_queue_wait_ns_total
+        );
+    }
+
+    #[tokio::test]
+    async fn gray_slowdown_and_offline_or_not_found_prechecks_behave_accurately() {
+        let clock = SimClock::new().with_auto_advance(true);
+        let mut perf = DiskPerfConfig::flash_default();
+        perf.base_write_latency_us = 200;
+        perf.max_iops = 100_000;
+        let disk = SimDiskIo::new_with_perf("nvme-0", SimRng::from_seed(5), clock.clone(), perf);
+
+        // Offline, NotFound, InvalidPath, and NoSpace errors MUST NOT inflate metrics or advance head.
+        disk.set_offline(true);
+        assert_eq!(
+            disk.write_file("b/x", Bytes::from_static(b"123")).await,
+            Err(DiskError::Offline)
+        );
+        disk.set_offline(false);
+        assert_eq!(
+            disk.fsync_file("b/missing").await,
+            Err(DiskError::NotFound("b/missing".to_string()))
+        );
+        assert_eq!(
+            disk.remove_file("b/missing").await,
+            Err(DiskError::NotFound("b/missing".to_string()))
+        );
+        disk.set_capacity_bytes(Some(2));
+        assert_eq!(
+            disk.write_file("b/too-big", Bytes::from_static(b"1234"))
+                .await,
+            Err(DiskError::NoSpace)
+        );
+        disk.set_capacity_bytes(None);
+
+        let m0 = disk.metrics_snapshot();
+        assert_eq!(m0.fg_ops_total, 0);
+        assert_eq!(m0.bg_ops_total, 0);
+        assert_eq!(clock.global_instant().0, 0);
+
+        // Healthy write (factor=1) takes ~200us; gray-slow write (factor=5) takes ~1000us.
+        disk.write_file("b/ok1", Bytes::from_static(b"ab"))
+            .await
+            .unwrap();
+        let t1 = clock.global_instant().0;
+        assert!(
+            (200_000..250_000).contains(&t1),
+            "unexpected healthy t1={t1}"
+        );
+
+        disk.set_gray_slowdown(5);
+        disk.write_file("b/ok2", Bytes::from_static(b"ab"))
+            .await
+            .unwrap();
+        let dt_slow = clock.global_instant().0 - t1;
+        assert!(
+            (1_000_000..1_100_000).contains(&dt_slow),
+            "expected 5x slowdown (~1ms), got {dt_slow}ns"
+        );
     }
 }

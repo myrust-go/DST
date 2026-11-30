@@ -170,7 +170,7 @@ async fn execute_perf_run_with_perf_disks(
         PerfRunMode::ThrottledAllSix => {
             let (iops, bps) = match media {
                 DiskMediaClass::Rotational => (Some(20), Some(4 * 1024 * 1024)),
-                DiskMediaClass::Flash => (Some(300), Some(64 * 1024 * 1024)),
+                DiskMediaClass::Flash => (Some(120), Some(32 * 1024 * 1024)),
             };
             (
                 SimScannerSpeed::Default,
@@ -356,13 +356,22 @@ async fn execute_perf_run_with_perf_disks(
     let fg_latencies = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
     let fg_lat_out = Arc::clone(&fg_latencies);
 
+    let fg_keys_for_storm: Vec<String> = fg_keys.iter().map(|(k, _)| k.clone()).collect();
     let fg_task = tokio::spawn(async move {
+        struct DoneGuard(Arc<AtomicBool>);
+        impl Drop for DoneGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let _done_guard = DoneGuard(fg_done_flag);
         let mut ops = 0u64;
         let interval = match media {
-            DiskMediaClass::Rotational => Duration::from_millis(60),
-            DiskMediaClass::Flash => Duration::from_millis(12),
+            DiskMediaClass::Rotational => Duration::from_millis(25),
+            DiskMediaClass::Flash => Duration::from_millis(6),
         };
-        for step in 0..16usize {
+        // 64 samples ensure P50 (idx 31), P95 (idx 60), and P99 (idx 63) are distinct order statistics.
+        for step in 0..64usize {
             fg_clock.sleep(interval).await;
             let t0 = fg_clock.global_instant();
             if step % 2 == 0 {
@@ -401,31 +410,55 @@ async fn execute_perf_run_with_perf_disks(
             fg_lat_out.lock().expect("fg lat").push(elapsed_ns);
             ops += 1;
         }
-        fg_done_flag.store(true, Ordering::SeqCst);
         Ok::<u64, String>(ops)
     });
 
     // Spawn concurrent background Data Scanner task in active modes.
     let bg_done_flag = Arc::clone(&bg_done);
     let fg_done_for_bg = Arc::clone(&fg_done);
+    let storm_cluster = Arc::clone(&site_a);
+    let storm_node = nodes[nodes.len() - 1].clone();
     let bg_task = if matches!(mode, PerfRunMode::BaselineOff) {
         None
     } else {
         Some(tokio::spawn(async move {
+            let mut storm_workers = tokio::task::JoinSet::new();
+            if matches!(mode, PerfRunMode::UnthrottledStorm) {
+                for worker_id in 0..2usize {
+                    let c = Arc::clone(&storm_cluster);
+                    let fg_done_w = Arc::clone(&fg_done_for_bg);
+                    let keys_w = fg_keys_for_storm.clone();
+                    let via_w = storm_node.clone();
+                    storm_workers.spawn(with_io_class(IoClass::ScannerBitrot, async move {
+                        let mut scrub_ops = 0u64;
+                        let mut idx = worker_id;
+                        while !fg_done_w.load(Ordering::SeqCst) && scrub_ops < 24 {
+                            let key = &keys_w[idx % keys_w.len()];
+                            let _ = c.heal_object(&via_w, fg_bucket, key).await;
+                            idx += 1;
+                            scrub_ops += 1;
+                        }
+                        scrub_ops
+                    }));
+                }
+            }
             let mut local_trace = Vec::new();
             let mut bg_ops = 0u64;
             // Run at least 1 complete 6-duty cycle; in UnthrottledStorm keep saturating drives
             // concurrently while foreground is running to prove contention detection.
             let max_cycles = if matches!(mode, PerfRunMode::UnthrottledStorm) {
-                8
+                4
             } else {
                 1
             };
-            for c in 0..max_cycles {
+            for _ in 0..max_cycles {
                 bg_ops += scanner.run_cycle(&mut local_trace).await;
-                if c >= 1 && fg_done_for_bg.load(Ordering::SeqCst) {
+                if fg_done_for_bg.load(Ordering::SeqCst) {
                     break;
                 }
+            }
+            while let Some(Ok(extra)) = storm_workers.join_next().await {
+                bg_ops += extra;
             }
             bg_done_flag.store(true, Ordering::SeqCst);
             (scanner.summary, bg_ops, local_trace)
@@ -435,12 +468,16 @@ async fn execute_perf_run_with_perf_disks(
     // Deterministically multiplex foreground & background tasks on virtual time!
     let completed = clock
         .drive_until(Duration::from_secs(600), || {
-            fg_done.load(Ordering::SeqCst) && bg_done.load(Ordering::SeqCst)
+            fg_task.is_finished() && bg_task.as_ref().is_none_or(|t| t.is_finished())
         })
         .await;
     if !completed {
         return Err(format!(
-            "perf run {media:?}/{mode:?} did not finish within virtual budget"
+            "perf run {media:?}/{mode:?} did not finish within virtual budget (now_ms={}, fg_finished={}, bg_finished={}, pending_waiters={})",
+            clock.global_instant().as_millis(),
+            fg_task.is_finished(),
+            bg_task.as_ref().is_none_or(|t| t.is_finished()),
+            clock.pending_waiters()
         ));
     }
 
@@ -473,6 +510,22 @@ async fn execute_perf_run_with_perf_disks(
                 .is_some_and(|c| c.checked > 0 && c.executed > 0)
         })
     });
+
+    let virtual_elapsed_ns = clock
+        .global_instant()
+        .saturating_duration_since(start_instant)
+        .as_nanos() as u64;
+    for (node_id, env) in &site_a.nodes {
+        for (idx, disk) in env.disks.iter().enumerate() {
+            let dm = disk.metrics_snapshot();
+            if dm.busy_ns_total > virtual_elapsed_ns {
+                return Err(format!(
+                    "drive {node_id}:{idx} exceeded 100% utilization: busy={}ns > elapsed={}ns",
+                    dm.busy_ns_total, virtual_elapsed_ns
+                ));
+            }
+        }
+    }
 
     let summary = VirtualPerfSummary {
         fg_samples: lats.len(),
@@ -533,7 +586,7 @@ pub async fn run_scanner_fg_io_isolation_and_budget_scenario(
             Ok(v) => v,
             Err(e) => {
                 oracle.record_violation("inv8_perf_baseline", label, e);
-                return total_ops;
+                continue;
             }
         };
         let (run_b, ops_b) = match execute_perf_run(
@@ -549,7 +602,7 @@ pub async fn run_scanner_fg_io_isolation_and_budget_scenario(
             Ok(v) => v,
             Err(e) => {
                 oracle.record_violation("inv8_perf_throttled", label, e);
-                return total_ops;
+                continue;
             }
         };
         total_ops += ops_a + ops_b;
@@ -601,12 +654,12 @@ pub async fn run_scanner_fg_io_isolation_and_budget_scenario(
         }
 
         // 3. Throttling / Budget Control Active Proof & Per-Drive I/O Budget Ceiling
-        // (1s window theoretical token-bucket bound: initial burst C + 1s refill R + leader lock).
+        // (1s window theoretical token-bucket bound: 100ms burst + 1s refill + leader lock).
         let (max_bg_iops, max_bg_bps) = match media {
             DiskMediaClass::Rotational => (45_u64, 8 * 1024 * 1024_u64),
             DiskMediaClass::Flash => (620_u64, 128 * 1024 * 1024_u64),
         };
-        let throttle_active = run_b.budget_wait_events + run_b.throttle_sleep_events > 0;
+        let throttle_active = run_b.budget_wait_events > 0 && run_b.throttle_sleep_events > 0;
         let budget_ceiling_ok = run_b.bg_peak_iops_per_drive <= max_bg_iops
             && run_b.bg_peak_bps_per_drive <= max_bg_bps;
         probes.always(
@@ -627,7 +680,10 @@ pub async fn run_scanner_fg_io_isolation_and_budget_scenario(
             oracle.record_violation(
                 "inv8_throttling_inactive",
                 label,
-                "neither disk I/O budget nor proportional sleeper engaged during active 6-duty scan",
+                format!(
+                    "expected both disk I/O budget and proportional sleeper to engage: waits={}, sleeps={}",
+                    run_b.budget_wait_events, run_b.throttle_sleep_events
+                ),
             );
         }
         if !budget_ceiling_ok {
@@ -669,7 +725,7 @@ pub async fn run_scanner_fg_io_isolation_and_budget_scenario(
                 Ok(v) => v,
                 Err(e) => {
                     oracle.record_violation("inv8_counterexample_run", "hdd", e);
-                    return total_ops;
+                    continue;
                 }
             };
             total_ops += ops_c;
