@@ -2089,7 +2089,11 @@ pub async fn run_pool_hot_reload_expansion_scenario(
             .multi
             .get_object(bucket, k)
             .await
-            .is_ok_and(|(_, bytes)| sha256_hex(&bytes) == *sha);
+            .is_ok_and(|(pool_id, bytes)| {
+                let actual = sha256_hex(&bytes);
+                trace.push(format!("hot_reload_read:{pool_id}:{k}:{actual}"));
+                actual == *sha
+            });
         probes.always(
             "hot_reload.expand_all_objects_sha256_intact",
             ok,
@@ -2405,7 +2409,11 @@ pub async fn run_pool_hot_reload_decommission_scenario(
             .multi
             .get_object(bucket, k)
             .await
-            .is_ok_and(|(pid, bytes)| surviving_pools.contains(&pid) && sha256_hex(&bytes) == *sha);
+            .is_ok_and(|(pool_id, bytes)| {
+                let actual = sha256_hex(&bytes);
+                trace.push(format!("hot_reload_read:{pool_id}:{k}:{actual}"));
+                surviving_pools.contains(&pool_id) && actual == *sha
+            });
         probes.always(
             "hot_reload.post_retire_sha256_intact",
             ok,

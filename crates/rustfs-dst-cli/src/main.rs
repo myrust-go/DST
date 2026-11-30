@@ -147,11 +147,17 @@ fn parse_scenario_token(token: &str) -> Result<Vec<ScenarioKind>, String> {
     }
 }
 
-fn parse_scenarios(raw: &str) -> Result<Vec<ScenarioKind>, String> {
+fn parse_scenarios(raw: &str, topology: TopologyKind) -> Result<Vec<ScenarioKind>, String> {
     let mut out = Vec::new();
     for token in raw.split(',') {
-        for sc in parse_scenario_token(token)? {
-            if !out.contains(&sc) {
+        let candidates = parse_scenario_token(token)?;
+        if !candidates.iter().any(|sc| sc.supports_topology(topology)) {
+            return Err(format!(
+                "{token} has no runnable scenarios on {topology}. Try --topology 4x4."
+            ));
+        }
+        for sc in candidates {
+            if sc.supports_topology(topology) && !out.contains(&sc) {
                 out.push(sc);
             }
         }
@@ -214,6 +220,10 @@ fn main() -> ExitCode {
             topology,
             seed,
         } => {
+            if !scenario.supports_topology(topology) {
+                eprintln!("{scenario} cannot run on {topology}. Try --topology 4x4.");
+                return ExitCode::FAILURE;
+            }
             let report = run_case(scenario, topology, seed, run_scenario);
             println!(
                 "{}",
@@ -263,6 +273,10 @@ fn main() -> ExitCode {
         } => {
             let mut ok = true;
             for scenario in ScenarioKind::ALL {
+                if !scenario.supports_topology(topology) {
+                    println!("SKIP {scenario} topo={topology} (unsupported topology)");
+                    continue;
+                }
                 let r1 = run_case(scenario, topology, seed, run_scenario);
                 let r2 = run_case(scenario, topology, seed, run_scenario);
                 let trace_short = r1.trace_sha256.get(..16).unwrap_or(&r1.trace_sha256);
@@ -313,7 +327,7 @@ fn main() -> ExitCode {
             fail_fast,
             json,
         } => {
-            let scenarios = match parse_scenarios(&scenario) {
+            let scenarios = match parse_scenarios(&scenario, topology) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("error: {e}");
@@ -473,8 +487,21 @@ mod tests {
     }
 
     #[test]
+    fn groups_use_supported_cases_and_explicit_requests_report_incompatible_topologies() {
+        let single = TopologyKind::OneByOne;
+        let supported = parse_scenarios("scanner", single).unwrap();
+        assert!(supported.contains(&ScenarioKind::ScannerCheckpointFailover));
+        assert!(!supported.contains(&ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot));
+        assert!(
+            parse_scenarios("scanner-drive-replacement-and-unrecoverable-bitrot", single).is_err()
+        );
+        assert!(parse_scenarios("core,scanner-perf", single).is_err());
+    }
+
+    #[test]
     fn parses_scanner_scenario_group_aliases_without_duplicates() {
-        let concurrent = parse_scenarios("scanner-concurrent").expect("scanner-concurrent");
+        let concurrent = parse_scenarios("scanner-concurrent", TopologyKind::FourByFour)
+            .expect("scanner-concurrent");
         assert_eq!(
             concurrent,
             vec![
@@ -484,11 +511,14 @@ mod tests {
             ]
         );
 
-        let perf = parse_scenarios("scanner-perf").expect("scanner-perf");
+        let perf = parse_scenarios("scanner-perf", TopologyKind::FourByFour).expect("scanner-perf");
         assert_eq!(perf, vec![ScenarioKind::ScannerFgIoIsolationAndBudget]);
 
-        let combined =
-            parse_scenarios("scanner-concurrent,scanner-perf,scanner").expect("combined aliases");
+        let combined = parse_scenarios(
+            "scanner-concurrent,scanner-perf,scanner",
+            TopologyKind::FourByFour,
+        )
+        .expect("combined aliases");
         assert_eq!(combined.len(), ScenarioKind::SCANNER.len());
         for expected in ScenarioKind::SCANNER {
             assert!(combined.contains(&expected), "missing {expected:?}");

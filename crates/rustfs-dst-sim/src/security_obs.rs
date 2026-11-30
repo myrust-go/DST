@@ -419,7 +419,7 @@ pub async fn run_post_object_sts_scenario(
     oracle: &mut ConsistencyOracle,
     trace: &mut Vec<String>,
 ) -> u64 {
-    let _rng = SimRng::from_seed(seed).fork("post-object-sts");
+    let rng = SimRng::from_seed(seed).fork("post-object-sts");
     let token = "sts-session-token-form";
     let mut headers = BTreeMap::new();
     let mut query = BTreeMap::new();
@@ -449,11 +449,23 @@ pub async fn run_post_object_sts_scenario(
     let wrong = authorize_post_object(&headers, &query, &form, token);
     query.clear();
     let missing = authorize_post_object(&headers, &query, &form, token);
-    let ok = form_only
-        == PostObjectDecision {
-            status: 204,
-            location: None,
-        }
+    // Exercise the status override across valid and unsupported form values.
+    let mut statuses = Vec::new();
+    let mut status_overrides_ok = true;
+    form.insert("x-amz-security-token".to_string(), token.to_string());
+    for _ in 0..16 {
+        let requested = [200, 201, 204, 403][rng.gen_range_usize(4)];
+        form.insert("success_action_status".to_string(), requested.to_string());
+        let decision = authorize_post_object(&headers, &query, &form, token);
+        status_overrides_ok &= decision.status == if requested == 403 { 204 } else { requested };
+        statuses.push(decision.status);
+    }
+    let ok = status_overrides_ok
+        && form_only
+            == PostObjectDecision {
+                status: 204,
+                location: None,
+            }
         && form_201.status == 201
         && form_only.status != 400
         && header_redirect
@@ -481,10 +493,10 @@ pub async fn run_post_object_sts_scenario(
         );
     }
     trace.push(format!(
-        "post_object:form={} wrong={} missing={}",
+        "post_object:form={} wrong={} missing={} overrides={statuses:?}",
         form_only.status, wrong.status, missing.status
     ));
-    6
+    6 + statuses.len() as u64
 }
 
 // ---------------------------------------------------------------------------

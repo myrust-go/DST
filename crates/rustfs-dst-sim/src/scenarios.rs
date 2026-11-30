@@ -319,6 +319,20 @@ impl ScenarioKind {
         ScenarioKind::Ec1Heal,
     ];
 
+    /// Whether this scenario has the peers and storage layout its workload exercises.
+    pub fn supports_topology(self, topology: TopologyKind) -> bool {
+        topology.spec().nodes > 1
+            || !matches!(
+                self,
+                Self::ScannerAllDutiesConcurrent
+                    | Self::ScannerCrossDutyOrderingChaos
+                    | Self::ScannerFgIoIsolationAndBudget
+                    | Self::ScannerDriveReplacementAndUnrecoverableBitrot
+                    | Self::PoolHotReloadExpansion
+                    | Self::PoolHotReloadDecommission
+            )
+    }
+
     pub const fn slug(self) -> &'static str {
         match self {
             Self::ErasureQuorum => "erasure-quorum",

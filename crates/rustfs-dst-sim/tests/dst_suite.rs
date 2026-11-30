@@ -18,6 +18,12 @@ use rustfs_dst_sim::advanced::run_oracle_mutation_self_tests;
 use rustfs_dst_sim::scenarios::{ScenarioKind, run_scenario};
 use rustfs_dst_sim::topology::TopologyKind;
 
+fn supported_scenarios(topo: TopologyKind) -> impl Iterator<Item = ScenarioKind> {
+    ScenarioKind::ALL
+        .into_iter()
+        .filter(move |scenario| scenario.supports_topology(topo))
+}
+
 #[test]
 fn scenario_matrix_passes() {
     assert_eq!(ScenarioKind::ALL.len(), 52);
@@ -34,21 +40,7 @@ fn scenario_matrix_passes() {
         TopologyKind::ThreeByTwo,
         TopologyKind::FourByTwo,
     ] {
-        for scenario in ScenarioKind::ALL {
-            // Multi-node maintenance and foreground I/O fixtures require a distributed topology.
-            if topo.spec().nodes == 1
-                && matches!(
-                    scenario,
-                    ScenarioKind::ScannerAllDutiesConcurrent
-                        | ScenarioKind::ScannerCrossDutyOrderingChaos
-                        | ScenarioKind::ScannerFgIoIsolationAndBudget
-                        | ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot
-                        | ScenarioKind::PoolHotReloadExpansion
-                        | ScenarioKind::PoolHotReloadDecommission
-                )
-            {
-                continue;
-            }
+        for scenario in supported_scenarios(topo) {
             let report = run_scenario(scenario, topo, 2026);
             assert!(
                 report.passed,
@@ -130,7 +122,7 @@ fn distinct_seeds_explore_distinct_traces() {
         TopologyKind::OneByFour,
         TopologyKind::FourByFour,
     ] {
-        for scenario in ScenarioKind::ALL {
+        for scenario in supported_scenarios(topo) {
             let a = run_scenario(scenario, topo, 101);
             let b = run_scenario(scenario, topo, 202);
             assert!(
@@ -158,7 +150,7 @@ fn identical_seeds_produce_identical_passing_reports() {
         TopologyKind::OneByFour,
         TopologyKind::FourByFour,
     ] {
-        for scenario in ScenarioKind::ALL {
+        for scenario in supported_scenarios(topo) {
             let a = run_scenario(scenario, topo, 42_4242);
             let b = run_scenario(scenario, topo, 42_4242);
             assert!(a.passed, "{scenario} on {topo} failed: {:?}", a.violations);
