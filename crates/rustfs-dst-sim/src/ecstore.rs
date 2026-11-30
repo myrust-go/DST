@@ -350,6 +350,7 @@ struct ListBucketResp {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct HealWriteReq {
+    tx_id: String,
     drive_idx: usize,
     meta: XlMeta,
     shard_bytes: Vec<u8>,
@@ -823,10 +824,7 @@ impl NodeRpcServer {
         let dst_part = format!("{ver_dir}/part.1");
         let dst_meta = format!("{obj_dir}/xl.meta");
         let bkp_meta = format!("{obj_dir}/xl.meta.bkp");
-        let heal_tmp_dir = format!(
-            ".rustfs.sys/tmp/heal-g{}-d{}",
-            req.meta.generation, req.drive_idx
-        );
+        let heal_tmp_dir = format!(".rustfs.sys/tmp/heal-{}", req.tx_id);
         let tmp_part = format!("{heal_tmp_dir}/part.1");
         let tmp_meta = format!("{heal_tmp_dir}/xl.meta");
 
@@ -3191,6 +3189,10 @@ impl SimCluster {
             return Ok(0);
         };
 
+        if healthy_by_slot.len() == self.topology.total_drives {
+            return Ok(0);
+        }
+        let tx_id = self.rng.gen_uuid_v4().to_string();
         let repaired_shards = if canonical.is_delete_marker {
             Vec::new()
         } else {
@@ -3253,6 +3255,7 @@ impl SimCluster {
             repaired_meta.shard_sha256 = shard_sha256;
 
             let req = HealWriteReq {
+                tx_id: tx_id.clone(),
                 drive_idx,
                 meta: repaired_meta,
                 shard_bytes,
@@ -4245,6 +4248,46 @@ mod tests {
             ),
             "expected UnrecoverableBitrot for committed unrecoverable object, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_heals_of_same_generation_keys_keep_their_shards_separate() {
+        let cluster = SimCluster::new_with_config(
+            TopologyKind::ThreeByTwo.spec(),
+            301,
+            ClusterSimConfig {
+                auto_advance_clock: false,
+                disk_perf: Some(DiskPerfConfig::flash_default()),
+                buggify_prob: 0.0,
+            },
+        );
+        let clock = cluster.clock.clone();
+        clock
+            .drive_to_completion(async move {
+                let keys = [
+                    ("apples", b"first payload".as_slice()),
+                    ("berries", b"second payload".as_slice()),
+                ];
+                for (key, bytes) in keys {
+                    let put = cluster
+                        .put_object("n1", "bkt", key, bytes, PutConditions::default())
+                        .await
+                        .unwrap();
+                    assert_eq!(put.generation, 1);
+                    assert!(cluster.inject_object_bitrot("n1", 0, "bkt", key, &put.version_id));
+                }
+
+                let (first, second) = tokio::join!(
+                    cluster.heal_object_locked("n1", "bkt", "apples"),
+                    cluster.heal_object_locked("n1", "bkt", "berries"),
+                );
+                assert_eq!(first.unwrap(), 1);
+                assert_eq!(second.unwrap(), 1);
+                let keys = keys.map(|(key, _)| key.to_owned());
+                let errors = cluster.verify_cluster_convergence("bkt", &keys).await;
+                assert!(errors.is_empty(), "{errors:?}");
+            })
+            .await;
     }
 
     #[tokio::test]
