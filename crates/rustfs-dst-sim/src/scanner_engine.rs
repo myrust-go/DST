@@ -2949,7 +2949,7 @@ pub async fn run_scanner_cross_duty_ordering_chaos_scenario(
                 reply_drop_pct,
                 max_delay_ms,
             } => {
-                site_a.network.set_link_profile(
+                site_a.network.clog_link(
                     from,
                     to,
                     LinkFaultProfile {
@@ -3029,20 +3029,29 @@ pub async fn run_scanner_cross_duty_ordering_chaos_scenario(
                 }
             }
             FaultAction::DriveTailTruncate {
-                node, drive_idx, ..
+                ref node,
+                drive_idx,
+                ..
             }
-            | FaultAction::TailTruncateShard { node, drive_idx } => {
+            | FaultAction::TailTruncateShard {
+                ref node,
+                drive_idx,
+            } => {
+                let trim_bytes = match action {
+                    FaultAction::DriveTailTruncate { trim_bytes, .. } => trim_bytes,
+                    _ => 1,
+                };
                 if tier_corrupt_slots.len() < max_tolerable_fault_drives
                     && site_a.inject_object_tail_truncate(
-                        &node,
+                        node,
                         drive_idx,
                         "chaos-bkt",
                         &tier_obj.key,
                         &tier_obj.version_id,
-                        1,
+                        trim_bytes,
                     )
                 {
-                    tier_corrupt_slots.insert((node, drive_idx));
+                    tier_corrupt_slots.insert((node.clone(), drive_idx));
                 }
             }
             FaultAction::WipeDrive { node, drive_idx } => {

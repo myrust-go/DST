@@ -2033,7 +2033,7 @@ async fn apply_fault(
             reply_drop_pct,
             max_delay_ms,
         } => {
-            cluster.network.set_link_profile(
+            cluster.network.clog_link(
                 from,
                 to,
                 LinkFaultProfile {
