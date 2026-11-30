@@ -1624,7 +1624,7 @@ impl SimCluster {
         &self,
         healthy_responded: usize,
         found: &[ShardReadEntry],
-    ) -> Option<XlMeta> {
+    ) -> Result<Option<XlMeta>, StoreError> {
         let unknown = self.topology.total_drives.saturating_sub(healthy_responded);
         let mut by_ver: BTreeMap<(u64, u64, String), Vec<&ShardReadEntry>> = BTreeMap::new();
         for entry in found {
@@ -1644,9 +1644,17 @@ impl SimCluster {
                 skipped_higher_votes += votes;
                 continue;
             }
-            return Some(entries[0].1.clone());
+            // Unreadable drives and overwritten votes can make a commit possible,
+            // but they cannot certify a version's conditions or version history.
+            if votes < self.topology.write_quorum {
+                return Err(StoreError::ReadQuorumNotMet {
+                    healthy: votes,
+                    required: self.topology.write_quorum,
+                });
+            }
+            return Ok(Some(entries[0].1.clone()));
         }
-        None
+        Ok(None)
     }
 
     /// Execute an erasure-coded `PutObject` with optional conditional headers.
@@ -1769,7 +1777,7 @@ impl SimCluster {
                 required: self.topology.read_quorum,
             });
         }
-        let Some(latest) = self.resolve_quorum_latest_meta(healthy_responded, &found) else {
+        let Some(latest) = self.resolve_quorum_latest_meta(healthy_responded, &found)? else {
             return Err(StoreError::NotFound(format!(
                 "{bucket}/{key}?versionId={target_version_id}"
             )));
@@ -1846,7 +1854,7 @@ impl SimCluster {
                 required: self.topology.read_quorum,
             });
         }
-        let Some(latest) = self.resolve_quorum_latest_meta(healthy_responded, &found) else {
+        let Some(latest) = self.resolve_quorum_latest_meta(healthy_responded, &found)? else {
             return Ok(Vec::new());
         };
         let versions = latest.visible_versions();
@@ -2039,7 +2047,17 @@ impl SimCluster {
         // Resolve preconditions ONLY against quorum-valid metadata (never against a
         // 1-drive provably uncommitted orphan!), while bumping `next_gen` above ALL
         // observed generations so the new commit supersedes any leftover orphans.
-        let current_latest = self.resolve_quorum_latest_meta(healthy_responded, &found);
+        let current_latest = if has_conditions || keep_version_history {
+            match self.resolve_quorum_latest_meta(healthy_responded, &found) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    lock_client.release(&lease).await;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         let max_seen_gen = found
             .iter()
             .map(|(_, m, _)| m.generation)
@@ -3977,6 +3995,48 @@ mod tests {
             .await
             .expect("If-Match against committed v1 must succeed");
         assert!(ok_cas.generation > p1.generation + 1);
+    }
+
+    #[tokio::test]
+    async fn ambiguous_delete_marker_cannot_authorize_conditional_or_versioned_operations() {
+        let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 81);
+        let live = cluster
+            .put_object_versioned("n1", "bkt", "obj", b"acked", PutConditions::default())
+            .await
+            .unwrap();
+        plant_meta(&cluster, 1, &delete_meta(live.generation + 1)).await;
+        for (node, drive, _) in cluster.drive_slots().into_iter().skip(1).take(3) {
+            assert!(cluster.inject_xl_meta_bitrot(&node, drive, "bkt", "obj"));
+        }
+        // Three drives respond with valid metadata: one orphan marker and two
+        // older live copies. Three undecodable responses cannot confirm a delete.
+        let create = PutConditions {
+            if_none_match_any: true,
+            ..Default::default()
+        };
+        let result = cluster
+            .put_object("n1", "bkt", "obj", b"wrong", create)
+            .await;
+        assert!(
+            matches!(result, Err(StoreError::ReadQuorumNotMet { .. })),
+            "{result:?}"
+        );
+        assert!(matches!(
+            cluster.list_object_versions("n1", "bkt", "obj").await,
+            Err(StoreError::ReadQuorumNotMet { .. })
+        ));
+        assert!(matches!(
+            cluster
+                .get_object_version("n1", "bkt", "obj", &live.version_id)
+                .await,
+            Err(StoreError::ReadQuorumNotMet { .. })
+        ));
+        // An unconditional replacement needs no prior history. The rejected
+        // conditional operation also must have released its lease.
+        cluster
+            .put_object("n1", "bkt", "obj", b"replacement", PutConditions::default())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
