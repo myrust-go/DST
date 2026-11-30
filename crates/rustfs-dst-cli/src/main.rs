@@ -76,12 +76,18 @@ enum Command {
     ListScenarios,
 }
 
-fn parse_scenarios(raw: &str) -> Result<Vec<ScenarioKind>, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
+fn parse_scenario_token(token: &str) -> Result<Vec<ScenarioKind>, String> {
+    match token.trim().to_ascii_lowercase().as_str() {
         "all" => Ok(ScenarioKind::ALL.to_vec()),
         "core" => Ok(ScenarioKind::CORE.to_vec()),
         "enterprise" => Ok(ScenarioKind::ENTERPRISE.to_vec()),
         "scanner" => Ok(ScenarioKind::SCANNER.to_vec()),
+        "scanner-concurrent" => Ok(vec![
+            ScenarioKind::ScannerAllDutiesConcurrent,
+            ScenarioKind::ScannerCrossDutyOrderingChaos,
+            ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot,
+        ]),
+        "scanner-perf" => Ok(vec![ScenarioKind::ScannerFgIoIsolationAndBudget]),
         "composite" => Ok(ScenarioKind::COMPOSITE.to_vec()),
         "gaps" => Ok(ScenarioKind::GAPS.to_vec()),
         "replication" => Ok(vec![
@@ -122,11 +128,20 @@ fn parse_scenarios(raw: &str) -> Result<Vec<ScenarioKind>, String> {
             ScenarioKind::CapacityQuota,
             ScenarioKind::OnDemandMigration,
         ]),
-        _ => raw
-            .split(',')
-            .map(str::parse::<ScenarioKind>)
-            .collect::<Result<Vec<_>, _>>(),
+        single => single.parse::<ScenarioKind>().map(|sc| vec![sc]),
     }
+}
+
+fn parse_scenarios(raw: &str) -> Result<Vec<ScenarioKind>, String> {
+    let mut out = Vec::new();
+    for token in raw.split(',') {
+        for sc in parse_scenario_token(token)? {
+            if !out.contains(&sc) {
+                out.push(sc);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn seed_range(start_seed: u64, count: u64) -> Result<RangeInclusive<u64>, &'static str> {

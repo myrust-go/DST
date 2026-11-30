@@ -115,6 +115,10 @@ struct SimNetworkInner {
     down_nodes: BTreeSet<NodeId>,
     links: HashMap<(NodeId, NodeId), LinkFaultProfile>,
     default_profile: LinkFaultProfile,
+    /// Optional per-link bandwidth cap in bytes/sec (virtual transmission delay).
+    link_bandwidth_bps: HashMap<(NodeId, NodeId), u64>,
+    /// Cumulative RPC payload bytes sent grouped by RPC method name.
+    bytes_by_method: BTreeMap<String, u64>,
     trace: Vec<NetworkTraceEvent>,
     seq: u64,
 }
@@ -144,12 +148,40 @@ impl SimNetwork {
                 down_nodes: BTreeSet::new(),
                 links: HashMap::new(),
                 default_profile: LinkFaultProfile::default(),
+                link_bandwidth_bps: HashMap::new(),
+                bytes_by_method: BTreeMap::new(),
                 trace: Vec::new(),
                 seq: 0,
             })),
             clock,
             rng,
         }
+    }
+
+    /// Cap directed link bandwidth in bytes/sec (adds deterministic serialization delay).
+    pub fn set_link_bandwidth(
+        &self,
+        from: impl Into<NodeId>,
+        to: impl Into<NodeId>,
+        bytes_per_sec: u64,
+    ) {
+        let mut inner = self.inner.lock().expect("SimNetwork lock poisoned");
+        if bytes_per_sec == 0 {
+            inner.link_bandwidth_bps.remove(&(from.into(), to.into()));
+        } else {
+            inner
+                .link_bandwidth_bps
+                .insert((from.into(), to.into()), bytes_per_sec);
+        }
+    }
+
+    /// Return deterministic snapshot of total RPC payload bytes transferred per method.
+    pub fn bytes_sent_snapshot(&self) -> BTreeMap<String, u64> {
+        self.inner
+            .lock()
+            .expect("SimNetwork lock poisoned")
+            .bytes_by_method
+            .clone()
     }
 
     /// Register an RPC handler for `node_id`.
@@ -324,7 +356,25 @@ impl Network for SimNetwork {
             });
         }
 
-        let req_delay = self.sample_delay(&profile);
+        let req_bytes = request.payload.len() as u64;
+        let link_bps = {
+            let mut inner = self.inner.lock().expect("SimNetwork lock poisoned");
+            *inner.bytes_by_method.entry(method.clone()).or_insert(0) += req_bytes;
+            inner
+                .link_bandwidth_bps
+                .get(&(from.to_string(), to.to_string()))
+                .copied()
+        };
+        let xfer_delay = link_bps
+            .filter(|&bps| bps > 0 && req_bytes > 0)
+            .map(|bps| {
+                Duration::from_nanos(
+                    (u128::from(req_bytes) * 1_000_000_000u128 / u128::from(bps))
+                        .min(u128::from(u64::MAX)) as u64,
+                )
+            })
+            .unwrap_or(Duration::ZERO);
+        let req_delay = self.sample_delay(&profile).saturating_add(xfer_delay);
         if !req_delay.is_zero() {
             self.clock.sleep(req_delay).await;
         }

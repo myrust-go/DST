@@ -33,14 +33,17 @@ use rustfs_dst_faults::buggify::Buggify;
 use rustfs_dst_faults::crash::{CrashPoint, CrashRegistry};
 use rustfs_dst_faults::probe::ProbeRegistry;
 use rustfs_dst_runtime::SimNodeEnv;
-use rustfs_dst_runtime::clock::SimClock;
-use rustfs_dst_runtime::disk::{DiskError, DiskIo, SimDiskIo};
+use rustfs_dst_runtime::clock::{Clock, SimClock};
+use rustfs_dst_runtime::disk::{
+    DiskError, DiskIo, DiskIoMetrics, DiskPerfConfig, SimDiskIo, current_io_class, with_io_class,
+};
 use rustfs_dst_runtime::network::{NetError, Network, RpcFrame, RpcHandler, SimNetwork};
 use rustfs_dst_runtime::rng::{RngSource, SimRng};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 const METHOD_DISK_STAGE: &str = "rustfs.disk.StageShard";
@@ -65,6 +68,12 @@ pub enum StoreError {
     WriteQuorumNotMet { acked: usize, required: usize },
     #[error("read quorum not met: healthy {healthy}, need {required}")]
     ReadQuorumNotMet { healthy: usize, required: usize },
+    #[error("unrecoverable bitrot: healthy {healthy}, need {required}, corrupted {corrupted}")]
+    UnrecoverableBitrot {
+        healthy: usize,
+        required: usize,
+        corrupted: usize,
+    },
     #[error("write outcome indeterminate (reply dropped after remote apply) at gen {generation}")]
     Indeterminate { generation: u64, version_id: String },
     #[error("precondition failed (If-Match / If-None-Match mismatch)")]
@@ -618,6 +627,16 @@ impl NodeRpcServer {
         disk.write_file(&dst_meta, meta_bytes)
             .await
             .map_err(|e| NetError::Io(e.to_string()))?;
+        let full_key = format!("{}/{}", req.meta.bucket, req.meta.key);
+        if self
+            .crashes
+            .take_if_armed(CrashPoint::HealWriteBeforeMetaFsync, &full_key)
+        {
+            disk.crash_and_reboot();
+            return Err(NetError::NodeDown(
+                "crash:HealWriteBeforeMetaFsync".to_string(),
+            ));
+        }
         disk.fsync_file(&dst_meta)
             .await
             .map_err(|e| NetError::Io(e.to_string()))?;
@@ -799,6 +818,46 @@ struct MultipartPart {
     original_len: usize,
 }
 
+/// Reason a background repair intent was emitted by `SimCluster`'s data path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MrfReason {
+    DegradedWrite,
+    DegradedDelete,
+    ReadRepairBitrot,
+    ReadRepairDegraded,
+    CorruptMeta,
+}
+
+/// Real data-path MRF / inline Read-Repair intent emitted by [`SimCluster`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MrfIntent {
+    pub bucket: String,
+    pub key: String,
+    pub version_id: String,
+    pub generation: u64,
+    pub reason: MrfReason,
+    pub enqueued_ns: u64,
+}
+
+/// Optional cluster simulation configuration controlling discrete-event time and
+/// per-drive latency/IOPS/bandwidth contention modeling.
+#[derive(Clone, Debug)]
+pub struct ClusterSimConfig {
+    pub auto_advance_clock: bool,
+    pub disk_perf: Option<DiskPerfConfig>,
+    pub buggify_prob: f64,
+}
+
+impl Default for ClusterSimConfig {
+    fn default() -> Self {
+        Self {
+            auto_advance_clock: true,
+            disk_perf: None,
+            buggify_prob: 0.35,
+        }
+    }
+}
+
 /// A simulated multi-node RustFS cluster wired over deterministic runtime traits.
 pub struct SimCluster {
     pub topology: TopologySpec,
@@ -810,27 +869,45 @@ pub struct SimCluster {
     pub crashes: CrashRegistry,
     pub buggify: Buggify,
     pub probes: ProbeRegistry,
+    pub mrf_intents: Arc<Mutex<Vec<MrfIntent>>>,
+    pub read_repair_intents: Arc<Mutex<Vec<MrfIntent>>>,
     multipart_sessions: BTreeMap<String, MultipartSession>,
 }
 
 impl SimCluster {
     pub fn new(topology: TopologySpec, seed: u64) -> Self {
-        let clock = SimClock::new().with_auto_advance(true);
+        Self::new_with_config(topology, seed, ClusterSimConfig::default())
+    }
+
+    pub fn new_with_config(topology: TopologySpec, seed: u64, config: ClusterSimConfig) -> Self {
+        let clock = SimClock::new().with_auto_advance(config.auto_advance_clock);
+        Self::new_with_shared_clock(topology, seed, clock, config)
+    }
+
+    /// Construct a simulated cluster bound to an existing shared [`SimClock`],
+    /// enabling multi-site / cross-cluster replication on one unified virtual timeline.
+    pub fn new_with_shared_clock(
+        topology: TopologySpec,
+        seed: u64,
+        clock: SimClock,
+        config: ClusterSimConfig,
+    ) -> Self {
         let rng = SimRng::from_seed(seed);
         let network = SimNetwork::new(clock.clone(), rng.fork("network"));
         let crashes = CrashRegistry::new();
-        let buggify = Buggify::seeded(seed, 0.35);
+        let buggify = Buggify::seeded(seed, config.buggify_prob);
         let probes = ProbeRegistry::new();
 
         let mut nodes = BTreeMap::new();
         let mut lock_services = BTreeMap::new();
         for node_id in topology.node_ids() {
-            let env = SimNodeEnv::new(
+            let env = SimNodeEnv::new_with_disk_perf(
                 node_id.clone(),
                 &clock,
                 &rng,
                 network.clone(),
                 topology.drives_per_node,
+                config.disk_perf.clone(),
             );
             let lock_svc = NodeLockService::new(env.clock.clone());
             let server = Arc::new(NodeRpcServer {
@@ -854,8 +931,130 @@ impl SimCluster {
             crashes,
             buggify,
             probes,
+            mrf_intents: Arc::new(Mutex::new(Vec::new())),
+            read_repair_intents: Arc::new(Mutex::new(Vec::new())),
             multipart_sessions: BTreeMap::new(),
         }
+    }
+
+    /// Drain pending write/delete-path MRF repair intents emitted by degraded quorums.
+    pub fn drain_mrf_intents(&self) -> Vec<MrfIntent> {
+        let mut guard = self.mrf_intents.lock().expect("mrf_intents lock poisoned");
+        std::mem::take(&mut *guard)
+    }
+
+    /// Drain pending inline read-repair intents emitted on bitrot/degraded reads.
+    pub fn drain_read_repair_intents(&self) -> Vec<MrfIntent> {
+        let mut guard = self
+            .read_repair_intents
+            .lock()
+            .expect("read_repair_intents lock poisoned");
+        std::mem::take(&mut *guard)
+    }
+
+    /// Wipe a drive completely to simulate bare-disk replacement.
+    pub fn wipe_drive(&self, node_id: &str, drive_idx: usize) {
+        if let Some(env) = self.nodes.get(node_id)
+            && let Some(disk) = env.disks.get(drive_idx)
+        {
+            disk.wipe_drive();
+        }
+    }
+
+    /// Adjust single-drive gray-failure latency multiplier (1 = healthy).
+    pub fn set_drive_gray_slowdown(&self, node_id: &str, drive_idx: usize, factor: u32) {
+        if let Some(env) = self.nodes.get(node_id)
+            && let Some(disk) = env.disks.get(drive_idx)
+        {
+            disk.set_gray_slowdown(factor);
+        }
+    }
+
+    /// Set or clear byte capacity quota on a drive (for ENOSPC fault injection).
+    pub fn set_drive_capacity(&self, node_id: &str, drive_idx: usize, capacity: Option<u64>) {
+        if let Some(env) = self.nodes.get(node_id)
+            && let Some(disk) = env.disks.get(drive_idx)
+        {
+            disk.set_capacity_bytes(capacity);
+        }
+    }
+
+    /// Enumerate `(bucket, key)` pairs stored on a specific drive by walking its
+    /// actual `xl.meta` entries (real drive-walk discovery for Data Scanner).
+    pub fn scan_drive_objects(&self, node_id: &str, drive_idx: usize) -> Vec<(String, String)> {
+        let Some(env) = self.nodes.get(node_id) else {
+            return Vec::new();
+        };
+        let Some(disk) = env.disks.get(drive_idx) else {
+            return Vec::new();
+        };
+        if disk.is_offline() {
+            return Vec::new();
+        }
+        let mut out = BTreeSet::new();
+        for path in disk.all_files() {
+            if path.starts_with(".rustfs.sys/") {
+                continue;
+            }
+            if let Some(prefix) = path.strip_suffix("/xl.meta")
+                && let Some((bucket, key)) = prefix.split_once('/')
+                && !bucket.is_empty()
+                && !key.is_empty()
+            {
+                out.insert((bucket.to_string(), key.to_string()));
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Aggregate virtual latency and I/O class metrics across every drive in the cluster.
+    pub fn aggregate_disk_metrics(&self) -> DiskIoMetrics {
+        let mut agg = DiskIoMetrics::default();
+        for env in self.nodes.values() {
+            for disk in &env.disks {
+                let m = disk.metrics_snapshot();
+                agg.fg_read_latencies_ns.extend(m.fg_read_latencies_ns);
+                agg.fg_write_latencies_ns.extend(m.fg_write_latencies_ns);
+                agg.fg_ops_total += m.fg_ops_total;
+                agg.fg_bytes_total += m.fg_bytes_total;
+                agg.bg_ops_total += m.bg_ops_total;
+                agg.bg_bytes_total += m.bg_bytes_total;
+                agg.bg_window_peak_iops = agg.bg_window_peak_iops.max(m.bg_window_peak_iops);
+                agg.bg_window_peak_bytes_per_sec = agg
+                    .bg_window_peak_bytes_per_sec
+                    .max(m.bg_window_peak_bytes_per_sec);
+                agg.fg_queue_wait_ns_total += m.fg_queue_wait_ns_total;
+                for (k, v) in m.ops_by_class {
+                    *agg.ops_by_class.entry(k).or_insert(0) += v;
+                }
+                for (k, v) in m.bytes_by_class {
+                    *agg.bytes_by_class.entry(k).or_insert(0) += v;
+                }
+            }
+        }
+        agg
+    }
+
+    /// Reset virtual disk metrics across all drives (e.g., after seeding warmup).
+    pub fn reset_all_disk_metrics(&self) {
+        for env in self.nodes.values() {
+            for disk in &env.disks {
+                disk.reset_metrics();
+            }
+        }
+    }
+
+    /// Deterministic SHA-256 over all drives' durable state hashes in this cluster.
+    pub fn all_durable_state_hash(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        for (node_id, env) in &self.nodes {
+            for (idx, disk) in env.disks.iter().enumerate() {
+                hasher.update(node_id.as_bytes());
+                hasher.update(idx.to_le_bytes());
+                hasher.update(disk.durable_state_hash());
+            }
+        }
+        hasher.finalize().into()
     }
 
     /// Enumerate every drive slot `(node_id, local_drive_idx, global_shard_idx)`.
@@ -983,6 +1182,7 @@ impl SimCluster {
         include_data: bool,
     ) -> (usize, Vec<(usize, XlMeta, Option<Vec<u8>>)>) {
         let slots = self.drive_slots();
+        let io_class = current_io_class();
         let mut join_set = tokio::task::JoinSet::new();
         for (ord, (node_id, drive_idx, global_idx)) in slots.into_iter().enumerate() {
             let net = self.network.clone();
@@ -994,12 +1194,12 @@ impl SimCluster {
                 include_data,
             };
             let payload = serde_json::to_vec(&req).expect("serialize ReadShardReq");
-            join_set.spawn(async move {
+            join_set.spawn(with_io_class(io_class, async move {
                 let res = net
                     .call(&caller, &node_id, RpcFrame::new(METHOD_DISK_READ, payload))
                     .await;
                 (ord, node_id, drive_idx, global_idx, res)
-            });
+            }));
         }
         let mut ordered = vec![None; self.topology.total_drives];
         while let Some(Ok((ord, node_id, drive_idx, global_idx, res))) = join_set.join_next().await
@@ -1180,11 +1380,12 @@ impl SimCluster {
 
         // Phase 1: Stage shards in `.rustfs.sys/tmp/<tx_id>` concurrently across all drives.
         // If staging fails to reach write quorum, abort BEFORE renaming `xl.meta` on any drive!
+        let io_class = current_io_class();
         let mut stage_join = tokio::task::JoinSet::new();
         for (ord, (node_id, drive_idx, req_bytes)) in req_payloads.iter().cloned().enumerate() {
             let net = self.network.clone();
             let caller = via_node.to_string();
-            stage_join.spawn(async move {
+            stage_join.spawn(with_io_class(io_class, async move {
                 let res = net
                     .call(
                         &caller,
@@ -1193,7 +1394,7 @@ impl SimCluster {
                     )
                     .await;
                 (ord, node_id, drive_idx, res)
-            });
+            }));
         }
         let mut stage_results = vec![None; req_payloads.len()];
         while let Some(Ok((ord, node_id, drive_idx, res))) = stage_join.join_next().await {
@@ -1225,7 +1426,7 @@ impl SimCluster {
             let (node_id, drive_idx, req_bytes) = req_payloads[ord].clone();
             let net = self.network.clone();
             let caller = via_node.to_string();
-            commit_join.spawn(async move {
+            commit_join.spawn(with_io_class(io_class, async move {
                 let res = net
                     .call(
                         &caller,
@@ -1234,7 +1435,7 @@ impl SimCluster {
                     )
                     .await;
                 (ord, node_id, drive_idx, res)
-            });
+            }));
         }
         let mut commit_results = vec![None; req_payloads.len()];
         while let Some(Ok((ord, node_id, drive_idx, res))) = commit_join.join_next().await {
@@ -1269,6 +1470,21 @@ impl SimCluster {
                     true,
                     json!({"key": resource, "acked": acked, "total": self.topology.total_drives}),
                 );
+                self.mrf_intents
+                    .lock()
+                    .expect("mrf_intents lock poisoned")
+                    .push(MrfIntent {
+                        bucket: bucket.to_string(),
+                        key: key.to_string(),
+                        version_id: version_id.clone(),
+                        generation: next_gen,
+                        reason: if is_delete_marker {
+                            MrfReason::DegradedDelete
+                        } else {
+                            MrfReason::DegradedWrite
+                        },
+                        enqueued_ns: self.clock.now_instant().0,
+                    });
             }
             lock_client.release(&lease).await;
             return Ok(PutResult {
@@ -1430,12 +1646,29 @@ impl SimCluster {
                 ));
             }
 
-            if bitrot_detected {
-                self.probes.sometimes(
-                    "ecstore.bitrot_transparently_reconstructed",
-                    true,
-                    json!({"bucket": bucket, "key": key}),
-                );
+            if bitrot_detected || healthy_shards.len() < self.topology.total_drives {
+                if bitrot_detected {
+                    self.probes.sometimes(
+                        "ecstore.bitrot_transparently_reconstructed",
+                        true,
+                        json!({"bucket": bucket, "key": key}),
+                    );
+                }
+                self.read_repair_intents
+                    .lock()
+                    .expect("read_repair_intents lock poisoned")
+                    .push(MrfIntent {
+                        bucket: bucket.to_string(),
+                        key: key.to_string(),
+                        version_id: canonical.version_id.clone(),
+                        generation: canonical.generation,
+                        reason: if bitrot_detected {
+                            MrfReason::ReadRepairBitrot
+                        } else {
+                            MrfReason::ReadRepairDegraded
+                        },
+                        enqueued_ns: self.clock.now_instant().0,
+                    });
             }
 
             return Ok(GetResult {
@@ -1903,6 +2136,24 @@ impl SimCluster {
                 selected = Some((canonical.clone(), healthy_by_slot, skipped_orphan));
                 break;
             }
+            // A generation whose `votes >= write_quorum` is provably committed, NOT an
+            // uncommitted orphan. Distinguish permanent unrecoverable corruption
+            // (`healthy + unreachable < min_needed`, i.e., even bringing every offline
+            // drive back cannot meet read quorum) from transient partitions/offline drives
+            // (`healthy + unreachable >= min_needed`).
+            if votes >= self.topology.write_quorum {
+                if healthy_by_slot.len() + unreachable < min_needed {
+                    return Err(StoreError::UnrecoverableBitrot {
+                        healthy: healthy_by_slot.len(),
+                        required: min_needed,
+                        corrupted: votes.saturating_sub(healthy_by_slot.len()),
+                    });
+                }
+                return Err(StoreError::ReadQuorumNotMet {
+                    healthy: healthy_by_slot.len(),
+                    required: min_needed,
+                });
+            }
             if healthy_by_slot.len() + unreachable < min_needed {
                 skipped_orphan = true;
                 skipped_higher_votes += votes;
@@ -1982,6 +2233,26 @@ impl SimCluster {
             );
         }
         Ok(healed_count)
+    }
+
+    /// Distributed-lock-guarded heal preventing races with concurrent foreground
+    /// PUT/DELETE mutations on `(bucket, key)`.
+    pub async fn heal_object_locked(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+    ) -> Result<usize, StoreError> {
+        let resource = format!("{bucket}/{key}");
+        let lock_client = self.lock_client(via_node);
+        let owner = format!("heal-{via_node}-{}", self.rng.gen_uuid_v4());
+        let lease = lock_client
+            .acquire(&resource, &owner, 3_000, false)
+            .await
+            .map_err(|e| StoreError::LockUnavailable(e.to_string()))?;
+        let res = self.heal_object(via_node, bucket, key).await;
+        lock_client.release(&lease).await;
+        res
     }
 
     /// Sweep orphaned `.rustfs.sys/tmp/` staging directories across all drives.
@@ -2414,6 +2685,44 @@ mod tests {
         assert_eq!(
             successes, 1,
             "expected exactly 1 CAS winner: a={res_a:?}, b={res_b:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn heal_fails_closed_on_committed_object_with_unrecoverable_bitrot() {
+        let cluster = SimCluster::new(TopologyKind::FourByFour.spec(), 29);
+        let v1 = cluster
+            .put_object("n1", "bkt", "obj", b"v1-data", PutConditions::default())
+            .await
+            .expect("put v1");
+        let v2 = cluster
+            .put_object("n1", "bkt", "obj", b"v2-data", PutConditions::default())
+            .await
+            .expect("put v2");
+        assert!(v2.generation > v1.generation);
+
+        // Corrupt parity_shards + 1 (= 5) shards on committed v2 so only 11 < 12 remain healthy.
+        for (node_id, drive_idx, _) in cluster.drive_slots().into_iter().take(5) {
+            assert!(cluster.inject_object_bitrot(
+                &node_id,
+                drive_idx,
+                "bkt",
+                "obj",
+                &v2.version_id
+            ));
+        }
+
+        let err = cluster.heal_object("n1", "bkt", "obj").await;
+        assert!(
+            matches!(
+                err,
+                Err(StoreError::UnrecoverableBitrot {
+                    healthy: 11,
+                    required: 12,
+                    corrupted: 5
+                })
+            ),
+            "expected UnrecoverableBitrot for committed unrecoverable object, got {err:?}"
         );
     }
 }

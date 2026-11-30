@@ -259,6 +259,63 @@ impl SimClock {
         SimInstant(inner.now_ns)
     }
 
+    /// Return the earliest scheduled timer deadline, if any task is parked in [`Clock::sleep`].
+    pub fn next_waiter_deadline(&self) -> Option<SimInstant> {
+        let inner = self.inner.lock().expect("SimClock lock poisoned");
+        inner.waiters.keys().next().copied().map(SimInstant)
+    }
+
+    /// Return total number of sleeping tasks currently registered on this virtual clock.
+    pub fn pending_waiters(&self) -> usize {
+        let inner = self.inner.lock().expect("SimClock lock poisoned");
+        inner.waiters.values().map(Vec::len).sum()
+    }
+
+    /// Advance the virtual clock directly to the earliest pending waiter deadline
+    /// (if any) and wake all tasks scheduled for that instant.
+    pub fn advance_to_next_waiter(&self) -> Option<SimInstant> {
+        let next = self.next_waiter_deadline()?;
+        self.advance_to(next);
+        Some(next)
+    }
+
+    /// Deterministically drive concurrent tasks parked on this virtual clock
+    /// (with `auto_advance = false`) inside a single-threaded Tokio runtime until
+    /// `done()` returns `true` or `max_virtual_dur` of virtual time has elapsed.
+    ///
+    /// Returns `true` if `done()` was reached within the virtual time budget.
+    pub async fn drive_until<F>(&self, max_virtual_dur: Duration, mut done: F) -> bool
+    where
+        F: FnMut() -> bool,
+    {
+        let limit = self.global_instant().saturating_add(max_virtual_dur);
+        loop {
+            // Drain all runnable tasks deterministically before advancing virtual time.
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+                if done() {
+                    return true;
+                }
+            }
+            let Some(next) = self.next_waiter_deadline() else {
+                // One more yield pass in case a task woke via a channel/mutex.
+                tokio::task::yield_now().await;
+                return done();
+            };
+            if next > limit {
+                self.advance_to(limit);
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                    if done() {
+                        return true;
+                    }
+                }
+                return done();
+            }
+            self.advance_to(next);
+        }
+    }
+
     fn effective_instant(&self, inner: &SimClockInner) -> SimInstant {
         let ns = self
             .node_id
@@ -389,5 +446,53 @@ mod tests {
 
         clock.advance(Duration::from_secs(5));
         assert_eq!(n1.now_instant().as_millis(), 16_000);
+    }
+
+    #[tokio::test]
+    async fn discrete_event_driver_multiplexes_concurrent_sleepers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let clock = SimClock::new(); // auto_advance = false
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let done_count = Arc::new(AtomicUsize::new(0));
+
+        let c1 = clock.clone();
+        let e1 = Arc::clone(&events);
+        let d1 = Arc::clone(&done_count);
+        let t1 = tokio::spawn(async move {
+            c1.sleep(Duration::from_millis(30)).await;
+            e1.lock()
+                .unwrap()
+                .push(("t1", c1.global_instant().as_millis()));
+            d1.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let c2 = clock.clone();
+        let e2 = Arc::clone(&events);
+        let d2 = Arc::clone(&done_count);
+        let t2 = tokio::spawn(async move {
+            c2.sleep(Duration::from_millis(10)).await;
+            e2.lock()
+                .unwrap()
+                .push(("t2", c2.global_instant().as_millis()));
+            c2.sleep(Duration::from_millis(40)).await;
+            e2.lock()
+                .unwrap()
+                .push(("t2", c2.global_instant().as_millis()));
+            d2.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let completed = clock
+            .drive_until(Duration::from_secs(1), || {
+                done_count.load(Ordering::SeqCst) == 2
+            })
+            .await;
+        assert!(completed);
+        t1.await.unwrap();
+        t2.await.unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![("t2", 10), ("t1", 30), ("t2", 50)]
+        );
     }
 }

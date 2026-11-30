@@ -49,6 +49,11 @@ use crate::scanner::{
     run_scanner_mrf_heal_starvation_scenario, run_scanner_pacing_memory_pool_fence_scenario,
     run_scanner_usage_census_durability_scenario,
 };
+use crate::scanner_engine::{
+    run_scanner_all_duties_concurrent_scenario, run_scanner_cross_duty_ordering_chaos_scenario,
+    run_scanner_drive_replacement_and_unrecoverable_bitrot_scenario,
+};
+use crate::scanner_perf::run_scanner_fg_io_isolation_and_budget_scenario;
 use crate::security_obs::{
     run_audit_logging_scenario, run_bucket_notification_scenario, run_oidc_sts_scenario,
     run_post_object_sts_scenario,
@@ -127,7 +132,7 @@ pub enum ScenarioKind {
     /// #19 On-demand lazy pull-through migration with local overwrite & tombstone shadowing.
     OnDemandMigration,
 
-    // --- Scanner-Centric Issue-Driven Chaos Scenarios (7) ---
+    // --- Scanner-Centric Issue-Driven Chaos Scenarios (11) ---
     /// [S1] Scanner SATB convergence, checkpoint survival across lock timeout/errors, and leader failover (#7108, #8494, #8461, #8457, #8618, #8141, #8297, #8888).
     ScannerCheckpointFailover,
     /// [S2] Scanner usage census durability, follower dirty-journal observation, ENOENT debt safety, read-only /tmp, and ILM decrement (#9520, #9471, #9664, #9672, #8478, #8670, #6958, #8106, #8924).
@@ -142,6 +147,14 @@ pub enum ScenarioKind {
     ScannerIlmReplTierCoupling,
     /// [S7] Bounded scanner cache memory, dynamic concurrency recovery, transient drive fault recovery, >64 part probe, and pool/migration pause-backlog fencing (#8456, #8477, #9469, #7967, #8667, #7968, #8564).
     ScannerPacingMemoryPoolFence,
+    /// [S8] Unified 6-duty concurrent Data Scanner (Usage, SiteRepl, ILM, BucketRepl, Bitrot, Heal/MRF) on real SimClusters verifying INV-1..INV-6.
+    ScannerAllDutiesConcurrent,
+    /// [S9] Cross-duty ordering chaos, all 5 scanner CrashPoints, bitrot-before-propagate, ILM-vs-SiteRepl anti-resurrection, and Swizzle-Clog faults.
+    ScannerCrossDutyOrderingChaos,
+    /// [S10] Discrete-event virtual-time HDD & Flash foreground I/O isolation, P95/P99 SLA, disk I/O budget adherence, and unthrottled counterexample check (INV-8).
+    ScannerFgIoIsolationAndBudget,
+    /// [S11] Full wiped-drive replacement rebuild alongside unrecoverable bitrot (> parity_shards) quarantine without scanner wedging (INV-7).
+    ScannerDriveReplacementAndUnrecoverableBitrot,
 
     // --- Multi-Pool Expansion + Concurrent All-Features & Zero-Downtime Hot-Reload Scenarios (4) ---
     /// [C1] Live 3x2/4x4 multi-pool expansion followed by Pool Decommission under concurrent S3 CRUD, Multipart, CAS, WORM, ILM, Quota, and Bitrot healing.
@@ -203,7 +216,7 @@ impl ScenarioKind {
         ScenarioKind::OnDemandMigration,
     ];
 
-    pub const SCANNER: [ScenarioKind; 7] = [
+    pub const SCANNER: [ScenarioKind; 11] = [
         ScenarioKind::ScannerCheckpointFailover,
         ScenarioKind::ScannerUsageCensusDurability,
         ScenarioKind::ScannerMrfHealStarvation,
@@ -211,6 +224,10 @@ impl ScenarioKind {
         ScenarioKind::ScannerDeleteRecoveryEnospc,
         ScenarioKind::ScannerIlmReplTierCoupling,
         ScenarioKind::ScannerPacingMemoryPoolFence,
+        ScenarioKind::ScannerAllDutiesConcurrent,
+        ScenarioKind::ScannerCrossDutyOrderingChaos,
+        ScenarioKind::ScannerFgIoIsolationAndBudget,
+        ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot,
     ];
 
     pub const COMPOSITE: [ScenarioKind; 4] = [
@@ -230,7 +247,7 @@ impl ScenarioKind {
         ScenarioKind::Ec1Heal,
     ];
 
-    pub const ALL: [ScenarioKind; 44] = [
+    pub const ALL: [ScenarioKind; 48] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -264,6 +281,10 @@ impl ScenarioKind {
         ScenarioKind::ScannerDeleteRecoveryEnospc,
         ScenarioKind::ScannerIlmReplTierCoupling,
         ScenarioKind::ScannerPacingMemoryPoolFence,
+        ScenarioKind::ScannerAllDutiesConcurrent,
+        ScenarioKind::ScannerCrossDutyOrderingChaos,
+        ScenarioKind::ScannerFgIoIsolationAndBudget,
+        ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot,
         ScenarioKind::ExpansionDecommissionAllFeatures,
         ScenarioKind::ExpansionRebalanceAllFeatures,
         ScenarioKind::PoolHotReloadExpansion,
@@ -312,6 +333,12 @@ impl ScenarioKind {
             Self::ScannerDeleteRecoveryEnospc => "scanner-delete-recovery-and-enospc",
             Self::ScannerIlmReplTierCoupling => "scanner-ilm-repl-tier-coupling",
             Self::ScannerPacingMemoryPoolFence => "scanner-pacing-memory-and-pool-fence",
+            Self::ScannerAllDutiesConcurrent => "scanner-all-duties-concurrent",
+            Self::ScannerCrossDutyOrderingChaos => "scanner-cross-duty-ordering-chaos",
+            Self::ScannerFgIoIsolationAndBudget => "scanner-fg-io-isolation-and-budget",
+            Self::ScannerDriveReplacementAndUnrecoverableBitrot => {
+                "scanner-drive-replacement-and-unrecoverable-bitrot"
+            }
             Self::ExpansionDecommissionAllFeatures => "expansion-decommission-all-features",
             Self::ExpansionRebalanceAllFeatures => "expansion-rebalance-all-features",
             Self::PoolHotReloadExpansion => "pool-hot-reload-expansion",
@@ -426,6 +453,18 @@ impl ScenarioKind {
             }
             Self::ScannerPacingMemoryPoolFence => {
                 "[S7] Bounded scanner cache memory, dynamic concurrency recovery, drive fault recovery, >64 part probe, and pool/migration pause-backlog fencing"
+            }
+            Self::ScannerAllDutiesConcurrent => {
+                "[S8] Unified 6-duty concurrent Data Scanner (Usage, SiteRepl, ILM, BucketRepl, Bitrot, Heal/MRF) on real SimClusters verifying INV-1..INV-6"
+            }
+            Self::ScannerCrossDutyOrderingChaos => {
+                "[S9] Cross-duty ordering chaos, all 5 scanner CrashPoints, bitrot-before-propagate, ILM-vs-SiteRepl anti-resurrection, and Swizzle-Clog faults"
+            }
+            Self::ScannerFgIoIsolationAndBudget => {
+                "[S10] Discrete-event virtual-time HDD & Flash foreground I/O isolation, P95/P99 SLA, disk I/O budget adherence, and unthrottled counterexample check (INV-8)"
+            }
+            Self::ScannerDriveReplacementAndUnrecoverableBitrot => {
+                "[S11] Full wiped-drive replacement rebuild alongside unrecoverable bitrot (> parity_shards) quarantine without scanner wedging (INV-7)"
             }
             Self::ExpansionDecommissionAllFeatures => {
                 "[C1] Live 3x2/4x4 multi-pool expansion + Pool Decommission under concurrent S3 CRUD, Multipart, CAS, WORM, ILM, Quota, and Bitrot RS-healing"
@@ -830,6 +869,46 @@ async fn run_scenario_async(
         }
         ScenarioKind::ScannerPacingMemoryPoolFence => {
             ops = run_scanner_pacing_memory_pool_fence_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ScannerAllDutiesConcurrent => {
+            ops = run_scanner_all_duties_concurrent_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ScannerCrossDutyOrderingChaos => {
+            ops = run_scanner_cross_duty_ordering_chaos_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ScannerFgIoIsolationAndBudget => {
+            ops = run_scanner_fg_io_isolation_and_budget_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot => {
+            ops = run_scanner_drive_replacement_and_unrecoverable_bitrot_scenario(
                 topology,
                 seed,
                 cluster.probes.clone(),
@@ -1685,6 +1764,24 @@ fn apply_fault(cluster: &SimCluster, action: &FaultAction) {
         }
         FaultAction::ClockSkew { node, skew_ms } => {
             cluster.clock.set_node_skew_ms(node, *skew_ms);
+        }
+        FaultAction::DriveGraySlow {
+            node,
+            drive_idx,
+            factor,
+        } => {
+            cluster.set_drive_gray_slowdown(node, *drive_idx, *factor);
+        }
+        FaultAction::DriveEnospc { node, drive_idx } => {
+            cluster.set_drive_capacity(node, *drive_idx, Some(0));
+        }
+        FaultAction::WipeDrive { node, drive_idx } => {
+            cluster.wipe_drive(node, *drive_idx);
+        }
+        FaultAction::BitrotShard { .. }
+        | FaultAction::TailTruncateShard { .. }
+        | FaultAction::RemoteTargetOutage { .. } => {
+            // Key- or target-scoped actions are applied directly by scanner chaos drivers.
         }
         FaultAction::HealAll => {
             cluster.heal_infrastructure();

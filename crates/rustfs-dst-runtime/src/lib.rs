@@ -33,7 +33,7 @@ pub mod rng;
 pub mod turmoil_net;
 
 use crate::clock::{Clock, SimClock};
-use crate::disk::{DiskIo, SimDiskIo};
+use crate::disk::{DiskIo, DiskPerfConfig, SimDiskIo};
 use crate::network::{Network, SimNetwork};
 use crate::rng::{RngSource, SimRng};
 use std::sync::Arc;
@@ -70,16 +70,43 @@ impl SimNodeEnv {
         network: SimNetwork,
         drives_per_node: usize,
     ) -> Self {
+        Self::new_with_disk_perf(
+            node_id,
+            root_clock,
+            root_rng,
+            network,
+            drives_per_node,
+            None,
+        )
+    }
+
+    /// Construct a simulated node whose virtual drives optionally model
+    /// latency, IOPS, bandwidth, and foreground-vs-background queue contention.
+    pub fn new_with_disk_perf(
+        node_id: impl Into<String>,
+        root_clock: &SimClock,
+        root_rng: &SimRng,
+        network: SimNetwork,
+        drives_per_node: usize,
+        disk_perf: Option<DiskPerfConfig>,
+    ) -> Self {
         let node_id = node_id.into();
         let clock = root_clock.for_node(&node_id);
         let rng = root_rng.fork(&format!("node:{node_id}"));
         let disks = (1..=drives_per_node)
             .map(|idx| {
                 let disk_id = format!("{node_id}:data{idx}");
-                Arc::new(SimDiskIo::new(
-                    disk_id.clone(),
-                    rng.fork(&format!("disk:{disk_id}")),
-                ))
+                let disk_rng = rng.fork(&format!("disk:{disk_id}"));
+                let disk = match &disk_perf {
+                    Some(perf) => SimDiskIo::new_with_perf(
+                        disk_id.clone(),
+                        disk_rng,
+                        clock.clone(),
+                        perf.clone(),
+                    ),
+                    None => SimDiskIo::new(disk_id.clone(), disk_rng),
+                };
+                Arc::new(disk)
             })
             .collect();
         Self {
