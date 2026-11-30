@@ -17,6 +17,9 @@
 //! Each scenario takes `(topology, seed)` and returns a [`ScenarioReport`]
 //! containing all invariant checks, CodeProbe coverage statistics, and a
 //! deterministic SHA-256 execution trace digest proving bit-for-bit replay.
+//!
+//! Issue numbers cited by a scenario are the upstream `rustfs/rustfs` behavior
+//! the model is intended to pin. A green run is not a product pass.
 
 use crate::advanced::{
     run_concurrent_linearizability_scenario, run_fs_crash_matrix_scenario,
@@ -25,6 +28,10 @@ use crate::advanced::{
 use crate::ecstore::{PutConditions, SimCluster, StoreError, XlMeta};
 use crate::enterprise_data::{
     run_capacity_quota_scenario, run_on_demand_migration_scenario, run_s3_tables_scenario,
+};
+use crate::gaps::{
+    run_conditional_etag_scenario, run_ec0_fail_closed_scenario, run_ec1_heal_scenario,
+    run_format_bootstrap_scenario, run_lock_congestion_scenario, run_suspended_versioning_scenario,
 };
 use crate::governance::{
     run_lifecycle_expiration_scenario, run_lifecycle_tag_scenario,
@@ -35,7 +42,8 @@ use crate::oracle::{ConsistencyOracle, InvariantViolation};
 use crate::pools::{
     run_decommission_consistency_safety_scenario, run_expansion_decommission_all_features_scenario,
     run_expansion_rebalance_all_features_scenario, run_pool_decommission_scenario,
-    run_pool_expansion_scenario, run_pool_rebalance_scenario,
+    run_pool_expansion_scenario, run_pool_hot_reload_decommission_scenario,
+    run_pool_hot_reload_expansion_scenario, run_pool_rebalance_scenario,
     run_rebalance_consistency_safety_scenario,
 };
 use crate::replication::{run_bucket_replication_scenario, run_site_replication_scenario};
@@ -45,8 +53,14 @@ use crate::scanner::{
     run_scanner_mrf_heal_starvation_scenario, run_scanner_pacing_memory_pool_fence_scenario,
     run_scanner_usage_census_durability_scenario,
 };
+use crate::scanner_engine::{
+    run_scanner_all_duties_concurrent_scenario, run_scanner_cross_duty_ordering_chaos_scenario,
+    run_scanner_drive_replacement_and_unrecoverable_bitrot_scenario,
+};
+use crate::scanner_perf::run_scanner_fg_io_isolation_and_budget_scenario;
 use crate::security_obs::{
     run_audit_logging_scenario, run_bucket_notification_scenario, run_oidc_sts_scenario,
+    run_post_object_sts_scenario,
 };
 use crate::topology::{TopologyKind, TopologySpec};
 use crate::turmoil_cluster::run_turmoil_tcp_quorum_sim_for_topology;
@@ -64,7 +78,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
-/// All supported deterministic simulation scenarios (10 core + 20 enterprise + 7 scanner + 2 composite = 39).
+/// Deterministic storage, scanner, and fault scenarios.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScenarioKind {
     // --- Core Storage & Consensus Scenarios (10) ---
@@ -131,7 +145,7 @@ pub enum ScenarioKind {
     /// #20 S3 multi-version consistency (`versionId` reads, delete-marker removal resurrection, bitrot & crash heal).
     S3VersioningConsistency,
 
-    // --- Scanner-Centric Issue-Driven Chaos Scenarios (7) ---
+    // --- Scanner-Centric Issue-Driven Chaos Scenarios (11) ---
     /// [S1] Scanner SATB convergence, checkpoint survival across lock timeout/errors, and leader failover (#7108, #8494, #8461, #8457, #8618, #8141, #8297, #8888).
     ScannerCheckpointFailover,
     /// [S2] Scanner usage census durability, follower dirty-journal observation, ENOENT debt safety, read-only /tmp, and ILM decrement (#9520, #9471, #9664, #9672, #8478, #8670, #6958, #8106, #8924).
@@ -146,12 +160,40 @@ pub enum ScenarioKind {
     ScannerIlmReplTierCoupling,
     /// [S7] Bounded scanner cache memory, dynamic concurrency recovery, transient drive fault recovery, >64 part probe, and pool/migration pause-backlog fencing (#8456, #8477, #9469, #7967, #8667, #7968, #8564).
     ScannerPacingMemoryPoolFence,
+    /// [S8] Unified 6-duty concurrent Data Scanner (Usage, SiteRepl, ILM, BucketRepl, Bitrot, Heal/MRF) on real SimClusters verifying INV-1..INV-6.
+    ScannerAllDutiesConcurrent,
+    /// [S9] Cross-duty ordering chaos, all 5 scanner CrashPoints, bitrot-before-propagate, ILM-vs-SiteRepl anti-resurrection, and Swizzle-Clog faults.
+    ScannerCrossDutyOrderingChaos,
+    /// [S10] Discrete-event virtual-time HDD & Flash foreground I/O isolation, P95/P99 SLA, disk I/O budget adherence, and unthrottled counterexample check (INV-8).
+    ScannerFgIoIsolationAndBudget,
+    /// [S11] Full wiped-drive replacement rebuild alongside unrecoverable bitrot (> parity_shards) quarantine without scanner wedging (INV-7).
+    ScannerDriveReplacementAndUnrecoverableBitrot,
 
-    // --- Multi-Pool Expansion + Concurrent All-Features Scenarios (2) ---
+    // --- Multi-Pool Expansion + Concurrent All-Features & Zero-Downtime Hot-Reload Scenarios (4) ---
     /// [C1] Live 3x2/4x4 multi-pool expansion followed by Pool Decommission under concurrent S3 CRUD, Multipart, CAS, WORM, ILM, Quota, and Bitrot healing.
     ExpansionDecommissionAllFeatures,
     /// [C2] Live 3x2/4x4 multi-pool expansion followed by Pool Rebalance under concurrent S3 CRUD, Multipart, CAS, WORM, ILM, Quota, and Bitrot healing.
     ExpansionRebalanceAllFeatures,
+    /// [C3] 4-phase Nginx-style zero-downtime live pool expansion (maintenance mode, config/preflight guards, 2PC joining-peer barrier, unchanged PIDs across 3x2 1->4 pools and 4x4 1->3 pools).
+    PoolHotReloadExpansion,
+    /// [C4] 4-phase zero-downtime pool decommission removal (decommission maintenance mode, undrained/self-removal/unresolved/write-gate guards, live drain + bitrot/WORM safety, Pool 0 physical retirement with unchanged surviving PIDs).
+    PoolHotReloadDecommission,
+
+    // --- Gap scenarios. Issue numbers are intent, not a product pass. ---
+    /// EC:0 / 1x1 missing data shard and Range GET fail closed (rustfs/rustfs#9764).
+    Ec0FailClosed,
+    /// Suspended versioning null delete marker stays `isLatest` (rustfs/rustfs#9713).
+    SuspendedVersioning,
+    /// PostObject form `x-amz-security-token` (rustfs/rustfs#9730, #1073).
+    PostObjectSts,
+    /// Lock-timeout schedule and Head/GET coherence (rustfs/rustfs#9329, #8822, #9586, #9518, #9028).
+    LockCongestion,
+    /// format.json / bootstrap / ready-with-zero-drives (rustfs/rustfs#9270, #9509, #9511, #9553, #9627).
+    FormatBootstrap,
+    /// Quoted and unquoted conditional ETags (rustfs/rustfs#1458, #9136).
+    ConditionalEtag,
+    /// EC:1 heal of one missing shard (rustfs/rustfs#8953).
+    Ec1Heal,
 }
 
 impl ScenarioKind {
@@ -191,7 +233,7 @@ impl ScenarioKind {
         ScenarioKind::S3VersioningConsistency,
     ];
 
-    pub const SCANNER: [ScenarioKind; 7] = [
+    pub const SCANNER: [ScenarioKind; 11] = [
         ScenarioKind::ScannerCheckpointFailover,
         ScenarioKind::ScannerUsageCensusDurability,
         ScenarioKind::ScannerMrfHealStarvation,
@@ -199,14 +241,30 @@ impl ScenarioKind {
         ScenarioKind::ScannerDeleteRecoveryEnospc,
         ScenarioKind::ScannerIlmReplTierCoupling,
         ScenarioKind::ScannerPacingMemoryPoolFence,
+        ScenarioKind::ScannerAllDutiesConcurrent,
+        ScenarioKind::ScannerCrossDutyOrderingChaos,
+        ScenarioKind::ScannerFgIoIsolationAndBudget,
+        ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot,
     ];
 
-    pub const COMPOSITE: [ScenarioKind; 2] = [
+    pub const COMPOSITE: [ScenarioKind; 4] = [
         ScenarioKind::ExpansionDecommissionAllFeatures,
         ScenarioKind::ExpansionRebalanceAllFeatures,
+        ScenarioKind::PoolHotReloadExpansion,
+        ScenarioKind::PoolHotReloadDecommission,
     ];
 
-    pub const ALL: [ScenarioKind; 39] = [
+    pub const GAPS: [ScenarioKind; 7] = [
+        ScenarioKind::Ec0FailClosed,
+        ScenarioKind::SuspendedVersioning,
+        ScenarioKind::PostObjectSts,
+        ScenarioKind::LockCongestion,
+        ScenarioKind::FormatBootstrap,
+        ScenarioKind::ConditionalEtag,
+        ScenarioKind::Ec1Heal,
+    ];
+
+    pub const ALL: [ScenarioKind; 52] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -244,8 +302,21 @@ impl ScenarioKind {
         ScenarioKind::ScannerDeleteRecoveryEnospc,
         ScenarioKind::ScannerIlmReplTierCoupling,
         ScenarioKind::ScannerPacingMemoryPoolFence,
+        ScenarioKind::ScannerAllDutiesConcurrent,
+        ScenarioKind::ScannerCrossDutyOrderingChaos,
+        ScenarioKind::ScannerFgIoIsolationAndBudget,
+        ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot,
         ScenarioKind::ExpansionDecommissionAllFeatures,
         ScenarioKind::ExpansionRebalanceAllFeatures,
+        ScenarioKind::PoolHotReloadExpansion,
+        ScenarioKind::PoolHotReloadDecommission,
+        ScenarioKind::Ec0FailClosed,
+        ScenarioKind::SuspendedVersioning,
+        ScenarioKind::PostObjectSts,
+        ScenarioKind::LockCongestion,
+        ScenarioKind::FormatBootstrap,
+        ScenarioKind::ConditionalEtag,
+        ScenarioKind::Ec1Heal,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -287,8 +358,23 @@ impl ScenarioKind {
             Self::ScannerDeleteRecoveryEnospc => "scanner-delete-recovery-and-enospc",
             Self::ScannerIlmReplTierCoupling => "scanner-ilm-repl-tier-coupling",
             Self::ScannerPacingMemoryPoolFence => "scanner-pacing-memory-and-pool-fence",
+            Self::ScannerAllDutiesConcurrent => "scanner-all-duties-concurrent",
+            Self::ScannerCrossDutyOrderingChaos => "scanner-cross-duty-ordering-chaos",
+            Self::ScannerFgIoIsolationAndBudget => "scanner-fg-io-isolation-and-budget",
+            Self::ScannerDriveReplacementAndUnrecoverableBitrot => {
+                "scanner-drive-replacement-and-unrecoverable-bitrot"
+            }
             Self::ExpansionDecommissionAllFeatures => "expansion-decommission-all-features",
             Self::ExpansionRebalanceAllFeatures => "expansion-rebalance-all-features",
+            Self::PoolHotReloadExpansion => "pool-hot-reload-expansion",
+            Self::PoolHotReloadDecommission => "pool-hot-reload-decommission",
+            Self::Ec0FailClosed => "ec0-fail-closed",
+            Self::SuspendedVersioning => "suspended-versioning",
+            Self::PostObjectSts => "post-object-sts",
+            Self::LockCongestion => "lock-congestion",
+            Self::FormatBootstrap => "format-bootstrap",
+            Self::ConditionalEtag => "conditional-etag",
+            Self::Ec1Heal => "ec1-heal",
         }
     }
 
@@ -405,11 +491,50 @@ impl ScenarioKind {
             Self::ScannerPacingMemoryPoolFence => {
                 "[S7] Bounded scanner cache memory, dynamic concurrency recovery, drive fault recovery, >64 part probe, and pool/migration pause-backlog fencing"
             }
+            Self::ScannerAllDutiesConcurrent => {
+                "[S8] Unified 6-duty concurrent Data Scanner (Usage, SiteRepl, ILM, BucketRepl, Bitrot, Heal/MRF) on real SimClusters verifying INV-1..INV-6"
+            }
+            Self::ScannerCrossDutyOrderingChaos => {
+                "[S9] Cross-duty ordering chaos, all 5 scanner CrashPoints, bitrot-before-propagate, ILM-vs-SiteRepl anti-resurrection, and Swizzle-Clog faults"
+            }
+            Self::ScannerFgIoIsolationAndBudget => {
+                "[S10] Discrete-event virtual-time HDD & Flash foreground I/O isolation, P95/P99 SLA, disk I/O budget adherence, and unthrottled counterexample check (INV-8)"
+            }
+            Self::ScannerDriveReplacementAndUnrecoverableBitrot => {
+                "[S11] Full wiped-drive replacement rebuild alongside unrecoverable bitrot (> parity_shards) quarantine without scanner wedging (INV-7)"
+            }
             Self::ExpansionDecommissionAllFeatures => {
                 "[C1] Live 3x2/4x4 multi-pool expansion + Pool Decommission under concurrent S3 CRUD, Multipart, CAS, WORM, ILM, Quota, and Bitrot RS-healing"
             }
             Self::ExpansionRebalanceAllFeatures => {
                 "[C2] Live 3x2/4x4 multi-pool expansion + Pool Rebalance under concurrent S3 CRUD, Multipart, CAS, WORM, ILM, Quota, and Bitrot RS-healing"
+            }
+            Self::PoolHotReloadExpansion => {
+                "[C3] Zero-downtime 4-phase live pool expansion with maintenance mode, config/preflight guards, 2PC joining-peer barrier, and preserved PIDs"
+            }
+            Self::PoolHotReloadDecommission => {
+                "[C4] Zero-downtime 4-phase live pool decommission removal with maintenance guards, drain safety, physical Pool 0 retirement, and preserved surviving PIDs"
+            }
+            Self::Ec0FailClosed => {
+                "[G01/G20] SimECStore EC:0 and 1x1: a missing data shard must fail GET and Range GET, never 206 (intent: rustfs#9764)"
+            }
+            Self::SuspendedVersioning => {
+                "[G03] Suspended versioning keeps the null delete marker isLatest over a newer object (intent: rustfs#9713)"
+            }
+            Self::PostObjectSts => {
+                "[G02] PostObject accepts x-amz-security-token from the form field and rejects a bad token (intent: rustfs#9730, #1073)"
+            }
+            Self::LockCongestion => {
+                "[G08] Quorum lock budget does not 503 on one straggler; Head 200 implies GET is not SlowDown (intent: rustfs#9329, #8822, #9586, #9518, #9028)"
+            }
+            Self::FormatBootstrap => {
+                "[G09] format.json retry, poisoned format, rebuild, and DNS zero-drive ready fail closed (intent: rustfs#9270, #9509, #9511, #9553, #9627)"
+            }
+            Self::ConditionalEtag => {
+                "[G06] Quoted and unquoted ETags plus conditional GET metadata (intent: rustfs#1458, #9136)"
+            }
+            Self::Ec1Heal => {
+                "[G10] 3-node EC:1 heals one missing data shard and fails closed past parity (intent: rustfs#8953)"
             }
         }
     }
@@ -855,6 +980,123 @@ async fn run_scenario_async(
                 )
                 .await
             }
+            ScenarioKind::ScannerAllDutiesConcurrent => {
+                run_scanner_all_duties_concurrent_scenario(
+                    topology,
+                    seed,
+                    probe_reg.clone(),
+                    &mut oracle,
+                    &mut trace,
+                )
+                .await
+            }
+            ScenarioKind::ScannerCrossDutyOrderingChaos => {
+                run_scanner_cross_duty_ordering_chaos_scenario(
+                    topology,
+                    seed,
+                    probe_reg.clone(),
+                    &mut oracle,
+                    &mut trace,
+                )
+                .await
+            }
+            ScenarioKind::ScannerFgIoIsolationAndBudget => {
+                run_scanner_fg_io_isolation_and_budget_scenario(
+                    topology,
+                    seed,
+                    probe_reg.clone(),
+                    &mut oracle,
+                    &mut trace,
+                )
+                .await
+            }
+            ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot => {
+                run_scanner_drive_replacement_and_unrecoverable_bitrot_scenario(
+                    topology,
+                    seed,
+                    probe_reg.clone(),
+                    &mut oracle,
+                    &mut trace,
+                )
+                .await
+            }
+            ScenarioKind::PoolHotReloadExpansion => {
+                run_pool_hot_reload_expansion_scenario(
+                    topology,
+                    seed,
+                    probe_reg.clone(),
+                    &mut oracle,
+                    &mut trace,
+                )
+                .await
+            }
+            ScenarioKind::PoolHotReloadDecommission => {
+                run_pool_hot_reload_decommission_scenario(
+                    topology,
+                    seed,
+                    probe_reg.clone(),
+                    &mut oracle,
+                    &mut trace,
+                )
+                .await
+            }
+            ScenarioKind::Ec0FailClosed => {
+                run_ec0_fail_closed_scenario(
+                    topology,
+                    seed,
+                    probe_reg.clone(),
+                    &mut oracle,
+                    &mut trace,
+                )
+                .await
+            }
+            ScenarioKind::SuspendedVersioning => {
+                run_suspended_versioning_scenario(
+                    topology,
+                    seed,
+                    probe_reg.clone(),
+                    &mut oracle,
+                    &mut trace,
+                )
+                .await
+            }
+            ScenarioKind::PostObjectSts => {
+                run_post_object_sts_scenario(seed, probe_reg.clone(), &mut oracle, &mut trace).await
+            }
+            ScenarioKind::LockCongestion => {
+                run_lock_congestion_scenario(
+                    topology,
+                    seed,
+                    probe_reg.clone(),
+                    &mut oracle,
+                    &mut trace,
+                )
+                .await
+            }
+            ScenarioKind::FormatBootstrap => {
+                run_format_bootstrap_scenario(
+                    topology,
+                    seed,
+                    probe_reg.clone(),
+                    &mut oracle,
+                    &mut trace,
+                )
+                .await
+            }
+            ScenarioKind::ConditionalEtag => {
+                run_conditional_etag_scenario(
+                    topology,
+                    seed,
+                    probe_reg.clone(),
+                    &mut oracle,
+                    &mut trace,
+                )
+                .await
+            }
+            ScenarioKind::Ec1Heal => {
+                run_ec1_heal_scenario(topology, seed, probe_reg.clone(), &mut oracle, &mut trace)
+                    .await
+            }
             ScenarioKind::TurmoilTcpCluster
             | ScenarioKind::ErasureQuorum
             | ScenarioKind::CrashConsistency
@@ -919,7 +1161,7 @@ async fn scenario_erasure_quorum(
                 &payload,
                 PutConditions {
                     if_none_match_any: true,
-                    if_match_sha256: None,
+                    ..PutConditions::default()
                 },
             )
             .await
@@ -937,7 +1179,7 @@ async fn scenario_erasure_quorum(
                 b"should-reject",
                 PutConditions {
                     if_none_match_any: true,
-                    if_match_sha256: None,
+                    ..PutConditions::default()
                 },
             )
             .await;
@@ -1175,7 +1417,7 @@ async fn scenario_erasure_quorum(
             replacement,
             PutConditions {
                 if_none_match_any: true,
-                if_match_sha256: None,
+                ..PutConditions::default()
             },
         )
         .await;
@@ -1911,6 +2153,24 @@ async fn apply_fault(
         }
         FaultAction::ClockDrift { node, drift_ppm } => {
             cluster.clock.set_node_drift_ppm(node, *drift_ppm);
+        }
+        FaultAction::DriveGraySlow {
+            node,
+            drive_idx,
+            factor,
+        } => {
+            cluster.set_drive_gray_slowdown(node, *drive_idx, *factor);
+        }
+        FaultAction::DriveEnospc { node, drive_idx } => {
+            cluster.set_drive_capacity(node, *drive_idx, Some(0));
+        }
+        FaultAction::WipeDrive { node, drive_idx } => {
+            cluster.wipe_drive(node, *drive_idx);
+        }
+        FaultAction::BitrotShard { .. }
+        | FaultAction::TailTruncateShard { .. }
+        | FaultAction::RemoteTargetOutage { .. } => {
+            // Key- or target-scoped actions are applied directly by scanner chaos drivers.
         }
         FaultAction::HealAll => {
             cluster.heal_infrastructure();

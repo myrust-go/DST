@@ -12,22 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Integration test suite proving determinism, seed diversity, oracle
-//! mutation sensitivity, and invariant preservation across all 39 RustFS DST
-//! scenarios (10 core + 20 enterprise + 7 scanner chaos + 2 composite) and
-//! all 5 topologies (`1x1`, `1x4`, `4x4`, `3x2`, `4x2`).
+//! Tests replay, seed diversity, checker sensitivity, and storage invariants.
 
 use rustfs_dst_sim::advanced::run_oracle_mutation_self_tests;
 use rustfs_dst_sim::scenarios::{ScenarioKind, run_scenario};
 use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
-fn all_39_scenarios_pass_across_all_5_topologies() {
-    assert_eq!(ScenarioKind::ALL.len(), 39);
+fn scenario_matrix_passes() {
+    assert_eq!(ScenarioKind::ALL.len(), 52);
+    assert_eq!(ScenarioKind::GAPS.len(), 7);
     assert_eq!(ScenarioKind::CORE.len(), 10);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 20);
-    assert_eq!(ScenarioKind::SCANNER.len(), 7);
-    assert_eq!(ScenarioKind::COMPOSITE.len(), 2);
+    assert_eq!(ScenarioKind::SCANNER.len(), 11);
+    assert_eq!(ScenarioKind::COMPOSITE.len(), 4);
 
     for topo in [
         TopologyKind::OneByOne,
@@ -37,6 +35,20 @@ fn all_39_scenarios_pass_across_all_5_topologies() {
         TopologyKind::FourByTwo,
     ] {
         for scenario in ScenarioKind::ALL {
+            // Multi-node maintenance and foreground I/O fixtures require a distributed topology.
+            if topo.spec().nodes == 1
+                && matches!(
+                    scenario,
+                    ScenarioKind::ScannerAllDutiesConcurrent
+                        | ScenarioKind::ScannerCrossDutyOrderingChaos
+                        | ScenarioKind::ScannerFgIoIsolationAndBudget
+                        | ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot
+                        | ScenarioKind::PoolHotReloadExpansion
+                        | ScenarioKind::PoolHotReloadDecommission
+                )
+            {
+                continue;
+            }
             let report = run_scenario(scenario, topo, 2026);
             assert!(
                 report.passed,
@@ -44,6 +56,24 @@ fn all_39_scenarios_pass_across_all_5_topologies() {
                 report.violations
             );
             assert!(!report.trace_sha256.is_empty());
+        }
+    }
+}
+
+#[test]
+fn gap_scenarios_pass_on_1x1_1x4_and_3x1() {
+    for topo in [
+        TopologyKind::OneByOne,
+        TopologyKind::OneByFour,
+        TopologyKind::ThreeByOne,
+    ] {
+        for scenario in ScenarioKind::GAPS {
+            let report = run_scenario(scenario, topo, 2026);
+            assert!(
+                report.passed,
+                "gap scenario {scenario} on {topo} failed: {:?}",
+                report.violations
+            );
         }
     }
 }

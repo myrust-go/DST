@@ -166,6 +166,7 @@ pub async fn run_concurrent_linearizability_scenario(
                                     PutConditions {
                                         if_none_match_any: true,
                                         if_match_sha256: None,
+                                        ..Default::default()
                                     },
                                 )
                                 .await;
@@ -202,6 +203,7 @@ pub async fn run_concurrent_linearizability_scenario(
                                     PutConditions {
                                         if_none_match_any: false,
                                         if_match_sha256: Some(expected.clone()),
+                                        ..Default::default()
                                     },
                                 )
                                 .await;
@@ -327,6 +329,7 @@ pub async fn run_concurrent_linearizability_scenario(
                             PutConditions {
                                 if_none_match_any: true,
                                 if_match_sha256: None,
+                                ..Default::default()
                             },
                         )
                         .await;

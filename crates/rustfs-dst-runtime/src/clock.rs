@@ -397,24 +397,6 @@ impl SimClock {
         inner.next_global_delta_ns().map(Duration::from_nanos)
     }
 
-    /// Advance simulated time directly to the earliest parked timer and wake all
-    /// timers due at that instant. Returns `Some(delta)` if a waiter existed.
-    pub fn advance_to_next_waiter(&self) -> Option<Duration> {
-        let delta = self.next_waiter_delta()?;
-        if delta.is_zero() {
-            let to_wake = {
-                let mut inner = self.inner.lock().expect("SimClock lock poisoned");
-                inner.ready_waiters()
-            };
-            for notify in to_wake {
-                notify.notify_waiters();
-            }
-        } else {
-            self.advance(delta);
-        }
-        Some(delta)
-    }
-
     /// Drive an async workload future to completion in deterministic
     /// discrete-event order: every time all runnable tasks park on [`Clock::sleep`],
     /// virtual time jumps to the earliest pending timer deadline.
@@ -423,42 +405,21 @@ impl SimClock {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let mut handle = tokio::spawn(fut);
-        let mut idle_yields = 0usize;
-        let mut last_waiters = self.waiter_count();
-        loop {
-            if handle.is_finished() {
-                return handle
-                    .await
-                    .expect("discrete-event driven task panicked or cancelled");
-            }
-            tokio::task::yield_now().await;
-            if handle.is_finished() {
-                return handle
-                    .await
-                    .expect("discrete-event driven task panicked or cancelled");
-            }
-            let cur_waiters = self.waiter_count();
-            if cur_waiters != last_waiters {
-                last_waiters = cur_waiters;
-                idle_yields = 0;
-                continue;
-            }
-            idle_yields += 1;
-            // Allow freshly spawned child tasks to poll and register timers before advancing.
-            if idle_yields >= 4 {
-                if self.advance_to_next_waiter().is_some() {
-                    idle_yields = 0;
-                    last_waiters = self.waiter_count();
-                } else {
-                    // No timers remain — await task completion directly.
-                    if let Ok(out) = (&mut handle).await {
-                        return out;
-                    }
-                    panic!("discrete-event driven task aborted with no pending timers");
+        let handle = tokio::spawn(fut);
+        while !handle.is_finished() {
+            for _ in 0..32 {
+                tokio::task::yield_now().await;
+                if handle.is_finished() {
+                    break;
                 }
             }
+            if !handle.is_finished() {
+                self.advance_to_next_waiter();
+            }
         }
+        handle
+            .await
+            .expect("discrete-event driven task panicked or cancelled")
     }
 
     /// Advance simulated time by `delta` and wake any timers whose deadline has passed.
@@ -500,6 +461,106 @@ impl SimClock {
     pub fn global_instant(&self) -> SimInstant {
         let inner = self.inner.lock().expect("SimClock lock poisoned");
         SimInstant(inner.now_ns)
+    }
+
+    /// Return the earliest scheduled timer deadline, if any task is parked in [`Clock::sleep`].
+    pub fn next_waiter_deadline(&self) -> Option<SimInstant> {
+        let inner = self.inner.lock().expect("SimClock lock poisoned");
+        inner
+            .next_global_delta_ns()
+            .map(|delta| SimInstant(inner.now_ns.saturating_add(delta)))
+    }
+
+    /// Return total number of sleeping tasks currently registered on this virtual clock.
+    pub fn pending_waiters(&self) -> usize {
+        let inner = self.inner.lock().expect("SimClock lock poisoned");
+        inner.waiters.len()
+    }
+
+    /// Advance the virtual clock directly to the earliest pending waiter deadline
+    /// (if any) and wake all tasks scheduled for that instant.
+    pub fn advance_to_next_waiter(&self) -> Option<SimInstant> {
+        let next = self.next_waiter_deadline()?;
+        self.advance(next.saturating_duration_since(self.global_instant()));
+        Some(next)
+    }
+
+    /// Deterministically drive concurrent tasks parked on this virtual clock
+    /// (with `auto_advance = false`) inside a single-threaded Tokio runtime until
+    /// `done()` returns `true` or `max_virtual_dur` of virtual time has elapsed.
+    ///
+    /// Returns `true` if `done()` was reached within the virtual time budget.
+    pub async fn drive_until<F>(&self, max_virtual_dur: Duration, mut done: F) -> bool
+    where
+        F: FnMut() -> bool,
+    {
+        const DRAIN_YIELDS_PER_TICK: usize = 32;
+        const STALL_RECOVERY_YIELDS: usize = 512;
+        const MAX_DRIVE_STEPS: usize = 1_000_000;
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            assert_eq!(
+                handle.runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::CurrentThread,
+                "SimClock::drive_until requires a single-threaded (current_thread) Tokio runtime"
+            );
+        }
+
+        let limit = self.global_instant().saturating_add(max_virtual_dur);
+        for _step in 0..MAX_DRIVE_STEPS {
+            // Drain runnable tasks deterministically before advancing virtual time.
+            for _ in 0..DRAIN_YIELDS_PER_TICK {
+                if done() {
+                    return true;
+                }
+                tokio::task::yield_now().await;
+            }
+            if done() {
+                return true;
+            }
+
+            let next = match self.next_waiter_deadline() {
+                Some(deadline) => deadline,
+                None => {
+                    // Tasks may be cascading through multi-hop JoinSets or Notify queues
+                    // (>16 polls) before registering their next SimClock timer.
+                    let mut late_deadline = None;
+                    for _ in 0..STALL_RECOVERY_YIELDS {
+                        if done() {
+                            return true;
+                        }
+                        tokio::task::yield_now().await;
+                        if let Some(d) = self.next_waiter_deadline() {
+                            late_deadline = Some(d);
+                            break;
+                        }
+                    }
+                    let Some(d) = late_deadline else {
+                        return done();
+                    };
+                    d
+                }
+            };
+
+            if next > limit {
+                self.advance_to(limit);
+                for _ in 0..DRAIN_YIELDS_PER_TICK {
+                    if done() {
+                        return true;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                return done();
+            }
+
+            if next <= self.global_instant() {
+                // Flush any waiter registered at or behind `now_ns`.
+                self.advance(Duration::ZERO);
+            } else {
+                self.advance_to(next);
+            }
+        }
+        done()
     }
 
     fn effective_instant(&self, inner: &SimClockInner) -> SimInstant {
@@ -729,5 +790,82 @@ mod tests {
         clock.advance(Duration::from_secs(5));
         assert_eq!(n1.now_instant().as_millis(), 5_000);
         assert_eq!(n2.now_instant().as_millis(), 25_000);
+    }
+
+    #[tokio::test]
+    async fn discrete_event_driver_multiplexes_concurrent_sleepers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let clock = SimClock::new(); // auto_advance = false
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let done_count = Arc::new(AtomicUsize::new(0));
+
+        let c1 = clock.clone();
+        let e1 = Arc::clone(&events);
+        let d1 = Arc::clone(&done_count);
+        let t1 = tokio::spawn(async move {
+            c1.sleep(Duration::from_millis(30)).await;
+            e1.lock()
+                .unwrap()
+                .push(("t1", c1.global_instant().as_millis()));
+            d1.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let c2 = clock.clone();
+        let e2 = Arc::clone(&events);
+        let d2 = Arc::clone(&done_count);
+        let t2 = tokio::spawn(async move {
+            c2.sleep(Duration::from_millis(10)).await;
+            e2.lock()
+                .unwrap()
+                .push(("t2", c2.global_instant().as_millis()));
+            c2.sleep(Duration::from_millis(40)).await;
+            e2.lock()
+                .unwrap()
+                .push(("t2", c2.global_instant().as_millis()));
+            d2.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let completed = clock
+            .drive_until(Duration::from_secs(1), || {
+                done_count.load(Ordering::SeqCst) == 2
+            })
+            .await;
+        assert!(completed);
+        t1.await.unwrap();
+        t2.await.unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![("t2", 10), ("t1", 30), ("t2", 50)]
+        );
+    }
+
+    #[tokio::test]
+    async fn drive_until_survives_deep_async_hop_chains_before_timer_registration() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let clock = SimClock::new();
+        let finished = Arc::new(AtomicBool::new(false));
+        let c_task = clock.clone();
+        let f_task = Arc::clone(&finished);
+
+        let handle = tokio::spawn(async move {
+            // Perform 64 cooperative async hops (> old 16-yield limit) before sleeping on SimClock.
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+            }
+            c_task.sleep(Duration::from_millis(25)).await;
+            f_task.store(true, Ordering::SeqCst);
+        });
+
+        let ok = clock
+            .drive_until(Duration::from_secs(1), || finished.load(Ordering::SeqCst))
+            .await;
+        assert!(
+            ok,
+            "drive_until exited prematurely before deep hop chain parked"
+        );
+        handle.await.unwrap();
+        assert_eq!(clock.global_instant().as_millis(), 25);
     }
 }

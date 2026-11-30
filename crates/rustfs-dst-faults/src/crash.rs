@@ -49,10 +49,20 @@ pub enum CrashPoint {
     HealAfterShardWriteBeforeMetaRename,
     /// Data movement (decommission/rebalance): after destination commit, before source cleanup.
     DecommissionAfterDestCommitBeforeSourceDelete,
+    /// Scanner usage publication: after staging usage JSON, before atomic rename into `.rustfs.sys`.
+    UsagePublishBeforeRename,
+    /// ILM tier transition: after remote tier upload succeeds, before local stub `xl.meta` fsync.
+    IlmTierBeforeStubFsync,
+    /// ILM delete of tiered object: after local version removal, before remote tier free-version GC.
+    IlmDeleteBeforeRemoteFree,
+    /// Heal write: after repaired shard write, before healed `xl.meta` fsync.
+    HealWriteBeforeMetaFsync,
+    /// Replication backlog: after queueing failed replica intent in memory, before MRF journal fsync.
+    ReplBacklogBeforeFsync,
 }
 
 impl CrashPoint {
-    /// Return every crash point variant in canonical order for exhaustive matrix testing.
+    /// Return the ten object, multipart, heal, and movement crash points in canonical order for exhaustive matrix testing.
     pub const ALL: [CrashPoint; 10] = [
         CrashPoint::RenameAfterDataRename,
         CrashPoint::RenameAfterBackupBeforeMetaCommit,
@@ -64,6 +74,15 @@ impl CrashPoint {
         CrashPoint::DeleteAfterMetaRenameBeforeFsync,
         CrashPoint::HealAfterShardWriteBeforeMetaRename,
         CrashPoint::DecommissionAfterDestCommitBeforeSourceDelete,
+    ];
+
+    /// Return the 5 scanner/ILM/heal/replication background maintenance crash points.
+    pub const SCANNER_ALL: [CrashPoint; 5] = [
+        CrashPoint::UsagePublishBeforeRename,
+        CrashPoint::IlmTierBeforeStubFsync,
+        CrashPoint::IlmDeleteBeforeRemoteFree,
+        CrashPoint::HealWriteBeforeMetaFsync,
+        CrashPoint::ReplBacklogBeforeFsync,
     ];
 }
 

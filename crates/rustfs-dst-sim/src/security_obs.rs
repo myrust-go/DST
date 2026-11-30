@@ -290,11 +290,201 @@ pub async fn run_oidc_sts_scenario(
         json!({}),
     );
 
+    // G15: an IdP that publishes only issuer + JWKS is enough for
+    // AssumeRoleWithWebIdentity. A wrong audience still fails. Intent: #7330.
+    let minimal_doc = DiscoveryDoc {
+        issuer: Some(expected_iss.to_string()),
+        jwks_uri: Some("https://idp.rustfs.example/jwks".to_string()),
+        authorization_endpoint: None,
+    };
+    let empty_doc = DiscoveryDoc {
+        issuer: None,
+        jwks_uri: None,
+        authorization_endpoint: None,
+    };
+    let carol = JwtToken::sign(
+        "kid-2",
+        "idp-key-material-v2",
+        expected_iss,
+        expected_aud,
+        "carol",
+        now - 1_000,
+        now + 60_000,
+        "readwrite",
+    );
+    let wrong_aud_current_key = JwtToken::sign(
+        "kid-2",
+        "idp-key-material-v2",
+        expected_iss,
+        "other-service",
+        "carol",
+        now - 1_000,
+        now + 60_000,
+        "readwrite",
+    );
+    let minimal_assume =
+        discovery_sufficient(&minimal_doc) && validate(&carol, now, &jwks_cache, &revoked_subs);
+    let empty_rejected = !discovery_sufficient(&empty_doc);
+    let wrong_aud_still_rejected = discovery_sufficient(&minimal_doc)
+        && !validate(&wrong_aud_current_key, now, &jwks_cache, &revoked_subs);
+    probes.always(
+        "oidc.minimal_issuer_jwks_discovery_allows_assume_role",
+        minimal_assume && empty_rejected && wrong_aud_still_rejected,
+        json!({
+            "minimal_assume": minimal_assume,
+            "empty_rejected": empty_rejected,
+            "wrong_aud_rejected": wrong_aud_still_rejected,
+        }),
+    );
+    if !(minimal_assume && empty_rejected && wrong_aud_still_rejected) {
+        oracle.record_violation(
+            "oidc_discovery",
+            "sts",
+            "issuer+JWKS discovery was rejected or a wrong audience was accepted",
+        );
+    }
+
     trace.push(format!(
         "oidc_sts:drop={drop_prob:.2}:seed={seed}:revoked={}",
         revoked_subs.len()
     ));
     ops + 8
+}
+
+#[derive(Clone, Debug)]
+struct DiscoveryDoc {
+    issuer: Option<String>,
+    jwks_uri: Option<String>,
+    authorization_endpoint: Option<String>,
+}
+
+fn discovery_sufficient(doc: &DiscoveryDoc) -> bool {
+    let issuer_ok = doc.issuer.as_ref().is_some_and(|issuer| !issuer.is_empty());
+    let jwks_ok = doc.jwks_uri.as_ref().is_some_and(|uri| !uri.is_empty());
+    // `authorization_endpoint` is optional (#7330). An empty value cannot replace JWKS.
+    let endpoint_optional = match &doc.authorization_endpoint {
+        None => true,
+        Some(value) => !value.is_empty() || jwks_ok,
+    };
+    issuer_ok && jwks_ok && endpoint_optional
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PostObjectDecision {
+    status: u16,
+    location: Option<String>,
+}
+
+fn authorize_post_object(
+    headers: &BTreeMap<String, String>,
+    query: &BTreeMap<String, String>,
+    form: &BTreeMap<String, String>,
+    expected_token: &str,
+) -> PostObjectDecision {
+    let presented = headers
+        .get("x-amz-security-token")
+        .or_else(|| query.get("x-amz-security-token"))
+        .or_else(|| form.get("x-amz-security-token"))
+        .map(String::as_str);
+    if presented != Some(expected_token) || expected_token.is_empty() {
+        return PostObjectDecision {
+            status: 403,
+            location: None,
+        };
+    }
+    if let Some(location) = form.get("success_action_redirect") {
+        return PostObjectDecision {
+            status: 303,
+            location: Some(location.clone()),
+        };
+    }
+    let status = form
+        .get("success_action_status")
+        .and_then(|raw| raw.parse::<u16>().ok())
+        .filter(|code| matches!(code, 200 | 201 | 204))
+        .unwrap_or(204);
+    PostObjectDecision {
+        status,
+        location: None,
+    }
+}
+
+/// G02. Browser PostObject must accept `x-amz-security-token` from the multipart
+/// form, not only from the header or query string. Intent: #9730, #1073.
+///
+/// This is the security-layer model. It does not parse a real SigV4 POST policy.
+pub async fn run_post_object_sts_scenario(
+    seed: u64,
+    probes: ProbeRegistry,
+    oracle: &mut ConsistencyOracle,
+    trace: &mut Vec<String>,
+) -> u64 {
+    let _rng = SimRng::from_seed(seed).fork("post-object-sts");
+    let token = "sts-session-token-form";
+    let mut headers = BTreeMap::new();
+    let mut query = BTreeMap::new();
+    let mut form = BTreeMap::new();
+    form.insert("key".to_string(), "uploads/a.bin".to_string());
+    form.insert("x-amz-security-token".to_string(), token.to_string());
+    form.insert("success_action_status".to_string(), "204".to_string());
+    let form_only = authorize_post_object(&headers, &query, &form, token);
+    form.insert("success_action_status".to_string(), "201".to_string());
+    let form_201 = authorize_post_object(&headers, &query, &form, token);
+    form.remove("x-amz-security-token");
+    form.remove("success_action_status");
+    form.insert(
+        "success_action_redirect".to_string(),
+        "https://app.example/done".to_string(),
+    );
+    headers.insert("x-amz-security-token".to_string(), token.to_string());
+    let header_redirect = authorize_post_object(&headers, &query, &form, token);
+    headers.clear();
+    form.remove("success_action_redirect");
+    query.insert("x-amz-security-token".to_string(), token.to_string());
+    let query_only = authorize_post_object(&headers, &query, &form, token);
+    query.insert(
+        "x-amz-security-token".to_string(),
+        "wrong-token".to_string(),
+    );
+    let wrong = authorize_post_object(&headers, &query, &form, token);
+    query.clear();
+    let missing = authorize_post_object(&headers, &query, &form, token);
+    let ok = form_only
+        == PostObjectDecision {
+            status: 204,
+            location: None,
+        }
+        && form_201.status == 201
+        && form_only.status != 400
+        && header_redirect
+            == PostObjectDecision {
+                status: 303,
+                location: Some("https://app.example/done".to_string()),
+            }
+        && query_only.status == 204
+        && wrong.status == 403
+        && missing.status == 403;
+    probes.always(
+        "auth.post_object_form_security_token_accepted",
+        ok,
+        json!({
+            "form_status": form_only.status,
+            "wrong_status": wrong.status,
+            "missing_status": missing.status,
+        }),
+    );
+    if !ok {
+        oracle.record_violation(
+            "post_object_sts",
+            "x-amz-security-token",
+            "form session token was rejected or a bad token was accepted",
+        );
+    }
+    trace.push(format!(
+        "post_object:form={} wrong={} missing={}",
+        form_only.status, wrong.status, missing.status
+    ));
+    6
 }
 
 // ---------------------------------------------------------------------------
