@@ -73,13 +73,18 @@ scenarios require every declared commit crash hook to fire on each run.
 
 | Topology | Nodes × Drives | Total Drives | Parity (`m`) | Data (`k`) | Read Quorum (`R`) | Write Quorum (`W`) |
 |---|---:|---:|---:|---:|---:|---:|
+| `1x1` | 1 × 1 | 1 | 0 | 1 | 1 | 1 |
+| `1x4` | 1 × 4 | 4 | 2 | 2 | 2 | 3 |
+| `3x1` | 3 × 1 | 3 | 1 | 2 | 2 | 2 |
 | `4x4` | 4 × 4 | 16 | 4 | 12 | 12 | 12 |
 | `3x2` | 3 × 2 | 6 | 3 | 3 | 3 | 4 |
 | `4x2` | 4 × 2 | 8 | 4 | 4 | 4 | 5 |
 
+`1x1` and `1x4` use the same names as the unmerged `feat/full-audit-hardening-and-advanced-dst` branch. The full campaign (`--scenario all`) is validated on `4x4`, `3x2`, and `4x2`. `--scenario gaps` is also validated on `1x1`, `1x4`, and `3x1`. Passing a gap scenario does not mean upstream `rustfs/rustfs` passed that issue.
+
 ## Documentation
 
-- [35-Scenario Coverage Matrix (7 Core + 19 Enterprise + 7 Scanner + 2 Composite)](docs/coverage-matrix.md)
+- [Coverage Matrix (7 Core + 19 Enterprise + 11 Scanner + 4 Composite + 7 Gap)](docs/coverage-matrix.md)
 - [Architecture & Upstream Trait Adoption Blueprint (`rustfs/rustfs`)](docs/architecture.md)
 - [Simulation Backends: In-Process, Turmoil, Madsim & Antithesis](docs/antithesis.md)
 - [Jepsen Distributed Verification Companion (`rustfs/Jepsen`)](https://github.com/rustfs/Jepsen)

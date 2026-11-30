@@ -17,8 +17,10 @@
 //! - Domain #18: **Capacity Quota** (`HARD` & `FIFO` distributed bucket quotas)
 //! - Domain #19: **On-Demand Migration** (Lazy pull-through migration + tombstone shadowing)
 
+use crate::ecstore::{PutConditions, SimCluster};
 use crate::erasure::sha256_hex;
 use crate::oracle::ConsistencyOracle;
+use crate::topology::TopologySpec;
 use rustfs_dst_faults::probe::ProbeRegistry;
 use rustfs_dst_runtime::clock::SimClock;
 use rustfs_dst_runtime::disk::{DiskIo, SimDiskIo};
@@ -33,6 +35,29 @@ use std::time::Duration;
 // ---------------------------------------------------------------------------
 // Domain #17: S3 Tables (Iceberg Optimistic Concurrency Control)
 // ---------------------------------------------------------------------------
+
+struct TableChange {
+    changed_files: Vec<String>,
+    snapshot: String,
+}
+
+fn apply_table_change(
+    rec: &mut IcebergTableRecord,
+    change: &TableChange,
+    new_token: &str,
+) -> Result<(), &'static str> {
+    // #9631: overwrite/merge with no changed files is a malformed request.
+    if change.changed_files.is_empty() {
+        return Err("Malformed");
+    }
+    rec.version_token = new_token.to_string();
+    rec.metadata_location = format!(
+        "s3://analytics-tb/sales/orders/metadata/{}.metadata.json",
+        change.snapshot
+    );
+    rec.snapshot_lineage.push(change.snapshot.clone());
+    Ok(())
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct IcebergTableRecord {
@@ -189,6 +214,76 @@ pub async fn run_s3_tables_scenario(
         );
     }
 
+    // G12: empty overwrite/merge is malformed (#9631). A delete with a real
+    // changed-file list commits (#9632) and survives crash (#9665).
+    let token_before = tables[&key].version_token.clone();
+    let lineage_before = tables[&key].snapshot_lineage.len();
+    let reject_empty = {
+        let rec = tables.get_mut(&key).unwrap();
+        let rejected = rec.snapshot_lineage.len() == lineage_before
+            && apply_table_change(
+                rec,
+                &TableChange {
+                    changed_files: Vec::new(),
+                    snapshot: "overwrite-empty".to_string(),
+                },
+                "should-not-commit",
+            )
+            .is_err();
+        rejected && rec.version_token == token_before
+    };
+    let delete_token = rng.gen_uuid_v4().to_string();
+    let delete_ok = {
+        let rec = tables.get_mut(&key).unwrap();
+        apply_table_change(
+            rec,
+            &TableChange {
+                changed_files: vec!["data/delete.parquet".to_string()],
+                snapshot: "delete-data".to_string(),
+            },
+            &delete_token,
+        )
+        .is_ok()
+    };
+    if delete_ok {
+        let rec = &tables[&key];
+        disk.write_file(
+            "catalog/orders.json",
+            bytes::Bytes::from(serde_json::to_vec(rec).unwrap()),
+        )
+        .await
+        .unwrap();
+        disk.fsync_file("catalog/orders.json").await.unwrap();
+        disk.fsync_dir("catalog").await.unwrap();
+        disk.crash_and_reboot();
+        let reloaded: IcebergTableRecord =
+            serde_json::from_slice(&disk.read_file("catalog/orders.json").await.unwrap()).unwrap();
+        tables.insert(key.clone(), reloaded);
+    }
+    let delete_survived = tables[&key].snapshot_lineage.last().map(String::as_str)
+        == Some("delete-data")
+        && tables[&key].version_token == delete_token;
+    let tables_ok = reject_empty && delete_ok && delete_survived && lineage_intact;
+    probes.always(
+        "s3_tables.delete_and_merge_reject_empty_and_survive_crash",
+        tables_ok,
+        json!({
+            "reject_empty": reject_empty,
+            "delete_survived": delete_survived,
+        }),
+    );
+    if !tables_ok {
+        oracle.record_violation(
+            "s3_tables_delete_merge",
+            "analytics-tb/sales/orders",
+            "empty merge was accepted or table delete did not survive crash",
+        );
+    }
+
+    trace.push(format!(
+        "s3_tables:snapshots={} delete_survived={delete_survived}",
+        tables[&key].snapshot_lineage.len()
+    ));
     trace.push(format!(
         "s3_tables:committed_catalog={}",
         sha256_hex(&serde_json::to_vec(&tables[&key]).unwrap())
@@ -301,6 +396,17 @@ impl QuotaBucket {
     fn abort_multipart(&mut self, size: u64) {
         self.reserved_bytes = self.reserved_bytes.saturating_sub(size);
     }
+
+    /// Reserve bytes without taking a bucket-wide lock. A second caller can
+    /// reserve while the first reservation is still outstanding.
+    fn try_reserve(&mut self, size: u64) -> Result<u64, &'static str> {
+        if self.used_bytes + self.reserved_bytes + size > self.limit_bytes {
+            return Err("QuotaExceeded");
+        }
+        self.reserved_bytes += size;
+        self.seq += 1;
+        Ok(self.seq)
+    }
 }
 
 pub async fn run_capacity_quota_scenario(
@@ -374,6 +480,71 @@ pub async fn run_capacity_quota_scenario(
         );
     }
 
+    // G04: concurrent reservations must overlap. A bucket-wide reservation lock
+    // would return namespace_lock_timeout for the second PUT. Delete must free
+    // the bytes SimECStore actually removed. Intent: #9690, #9425, #1748.
+    let mut concurrent = QuotaBucket::new(QuotaMode::Hard, 1_000);
+    let first = concurrent.try_reserve(100);
+    let second = concurrent.try_reserve(100);
+    let overlapped = first.is_ok()
+        && second.is_ok()
+        && first != second
+        && concurrent.reserved_bytes == 200
+        && !matches!(first, Err("namespace_lock_timeout"))
+        && !matches!(second, Err("namespace_lock_timeout"));
+    probes.always(
+        "quota.concurrent_puts_not_serialized_by_reservation_lock",
+        overlapped,
+        json!({"reserved": concurrent.reserved_bytes}),
+    );
+    if !overlapped {
+        oracle.record_violation(
+            "quota_reservation_lock",
+            "concurrent",
+            "quota reservation serialized PUTs or returned namespace_lock_timeout",
+        );
+    }
+
+    let store = SimCluster::new(TopologySpec::new("4x4", 4, 4), seed ^ 0x9425);
+    let mut ledger = QuotaBucket::new(QuotaMode::Hard, 100);
+    let payload_a = vec![7u8; 60];
+    let payload_c = vec![9u8; 60];
+    store
+        .put_object("n1", "quota", "a", &payload_a, PutConditions::default())
+        .await
+        .expect("quota put a");
+    assert!(ledger.try_put("a", payload_a.len() as u64, false));
+    store
+        .put_object("n1", "quota", "b", &[8u8; 40], PutConditions::default())
+        .await
+        .expect("quota put b");
+    assert!(ledger.try_put("b", 40, false));
+    assert!(!ledger.try_put("overflow", 10, false));
+    store
+        .delete_object("n1", "quota", "a")
+        .await
+        .expect("quota delete a");
+    ledger.delete("a");
+    let reclaimed = ledger.used_bytes == 40 && ledger.try_put("c", payload_c.len() as u64, false);
+    let stored_again = store
+        .put_object("n1", "quota", "c", &payload_c, PutConditions::default())
+        .await
+        .is_ok();
+    let accounted = ledger.used_bytes == ledger.objects.values().map(|obj| obj.size).sum::<u64>();
+    probes.always(
+        "quota.delete_reclaims_bytes_for_new_put",
+        reclaimed && stored_again && accounted,
+        json!({"used": ledger.used_bytes, "accounted": accounted}),
+    );
+    if !(reclaimed && stored_again && accounted) {
+        oracle.record_violation(
+            "quota_delete_reclaim",
+            "quota/a",
+            "delete did not free quota bytes for a subsequent put",
+        );
+    }
+    ops += 6;
+
     // Randomized fuzz loop over HARD quota ensuring limit is never breached.
     for i in 0..20 {
         let size = (50 + rng.gen_range_usize(300)) as u64;
@@ -392,7 +563,7 @@ pub async fn run_capacity_quota_scenario(
     }
 
     trace.push(format!(
-        "capacity_quota:hard_used={} fifo_used={}",
+        "capacity_quota:hard_used={} fifo_used={} overlapped={overlapped} reclaimed={reclaimed}",
         hard.used_bytes, fifo.used_bytes
     ));
     ops + 4
