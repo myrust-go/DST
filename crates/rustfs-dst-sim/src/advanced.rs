@@ -293,7 +293,7 @@ pub async fn run_concurrent_linearizability_scenario(
                 });
             });
 
-            while join_set.join_next().await.is_some() {}
+            join_set.join_all().await;
         })
         .await;
 
@@ -359,10 +359,15 @@ pub async fn run_concurrent_linearizability_scenario(
             format!("expected 1 If-None-Match winner, got {cas_winners}"),
         );
     }
-    probes.reachable(
-        "linearizability.concurrent_cas_contention_exercised",
-        json!({"conflicts": cas_conflicts.load(Ordering::SeqCst) + 1}),
-    );
+    let burst_conflicts = usize::from(matches!(r_a, Err(StoreError::PreconditionFailed)))
+        + usize::from(matches!(r_b, Err(StoreError::PreconditionFailed)));
+    let conflicts = cas_conflicts.load(Ordering::SeqCst) + burst_conflicts;
+    if conflicts > 0 {
+        probes.reachable(
+            "linearizability.concurrent_cas_contention_exercised",
+            json!({"conflicts": conflicts}),
+        );
+    }
 
     // Run exact Wing-Gong / Porcupine concurrent linearizability verification!
     let checker = history.lock().unwrap().clone();

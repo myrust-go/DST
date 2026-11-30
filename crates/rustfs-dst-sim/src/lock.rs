@@ -469,7 +469,7 @@ impl QuorumLockClient {
                 .spawn(async move { (idx, peer.clone(), net.call(&caller, &peer, frame).await) });
         }
         let mut ordered = vec![None; self.lock_peers.len()];
-        while let Some(Ok((idx, peer, res))) = join_set.join_next().await {
+        for (idx, peer, res) in join_set.join_all().await {
             ordered[idx] = Some((peer, res));
         }
 

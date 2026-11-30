@@ -131,6 +131,45 @@ pub struct XlMeta {
     pub version_history: Vec<VersionEntry>,
 }
 
+impl XlMeta {
+    fn visible_versions(&self) -> Vec<VersionEntry> {
+        // A permanent deletion writes an internal tombstone with an empty digest.
+        // Ordinary deletes store SHA-256 of the empty payload.
+        if self.version_history.is_empty()
+            && !(self.is_delete_marker && self.payload_sha256.is_empty())
+        {
+            vec![VersionEntry {
+                version_id: self.version_id.clone(),
+                generation: self.generation,
+                is_delete_marker: self.is_delete_marker,
+                orig_len: self.orig_len,
+                payload_sha256: self.payload_sha256.clone(),
+                shard_sha256: self.shard_sha256.clone(),
+            }]
+        } else {
+            self.version_history.clone()
+        }
+    }
+}
+
+/// Use the quorum-selected version stack on every drive. Only that drive can
+/// supply its historical shard checksums; a drive that missed a version has none.
+fn history_for_drive(versions: &[VersionEntry], local_meta: Option<&XlMeta>) -> Vec<VersionEntry> {
+    let checksums: BTreeMap<_, _> = local_meta
+        .into_iter()
+        .flat_map(XlMeta::visible_versions)
+        .map(|v| (v.version_id, v.shard_sha256))
+        .collect();
+    let mut history = versions.to_vec();
+    for entry in &mut history {
+        entry.shard_sha256 = checksums
+            .get(&entry.version_id)
+            .cloned()
+            .unwrap_or_default();
+    }
+    history
+}
+
 /// Summary of an object version returned by [`SimCluster::list_object_versions`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObjectVersionInfo {
@@ -252,6 +291,9 @@ struct RollbackMetaReq {
     failed_generation: u64,
     #[serde(default)]
     failed_version_id: String,
+    /// Metadata-only version deletions reuse a previously committed shard.
+    #[serde(default)]
+    preserve_version_data: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -686,9 +728,11 @@ impl NodeRpcServer {
                 // on a drive that missed earlier generations ([D-03]).
                 let _ = disk.remove_file(&dst_meta).await;
             }
-            let _ = disk
-                .remove_dir_all(&format!("{obj_dir}/{}", cur_meta.version_id))
-                .await;
+            if !req.preserve_version_data {
+                let _ = disk
+                    .remove_dir_all(&format!("{obj_dir}/{}", cur_meta.version_id))
+                    .await;
+            }
             let _ = disk.fsync_dir(&obj_dir).await;
         }
         Ok(RpcFrame::new(METHOD_DISK_ROLLBACK, Vec::new()))
@@ -1542,8 +1586,7 @@ impl SimCluster {
             }));
         }
         let mut ordered = vec![None; self.topology.total_drives];
-        while let Some(Ok((ord, node_id, drive_idx, global_idx, res))) = join_set.join_next().await
-        {
+        for (ord, node_id, drive_idx, global_idx, res) in join_set.join_all().await {
             ordered[ord] = Some((node_id, drive_idx, global_idx, res));
         }
 
@@ -1732,13 +1775,10 @@ impl SimCluster {
             )));
         };
         let Some(ver_entry) = latest
-            .version_history
-            .iter()
+            .visible_versions()
+            .into_iter()
             .find(|v| v.version_id == target_version_id)
         else {
-            if latest.version_id == target_version_id && !latest.is_delete_marker {
-                return self.get_object(via_node, bucket, key).await;
-            }
             return Err(StoreError::NotFound(format!(
                 "{bucket}/{key}?versionId={target_version_id}"
             )));
@@ -1751,13 +1791,12 @@ impl SimCluster {
 
         let mut healthy_shards = Vec::new();
         for (global_idx, meta, maybe_bytes) in &found {
-            let expected_shard_sha = meta
-                .version_history
-                .iter()
-                .find(|v| v.version_id == target_version_id)
-                .map(|v| v.shard_sha256.as_str());
-            if let (Some(bytes), Some(expected_sha)) = (maybe_bytes, expected_shard_sha)
-                && sha256_hex(bytes) == expected_sha
+            let local_version = meta
+                .visible_versions()
+                .into_iter()
+                .find(|v| v.version_id == target_version_id);
+            if let (Some(bytes), Some(local)) = (maybe_bytes, local_version)
+                && sha256_hex(bytes) == local.shard_sha256
             {
                 healthy_shards.push((*global_idx, bytes.clone()));
             }
@@ -1810,19 +1849,10 @@ impl SimCluster {
         let Some(latest) = self.resolve_quorum_latest_meta(healthy_responded, &found) else {
             return Ok(Vec::new());
         };
-        if latest.version_history.is_empty() {
-            return Ok(vec![ObjectVersionInfo {
-                version_id: latest.version_id.clone(),
-                generation: latest.generation,
-                is_latest: true,
-                is_delete_marker: latest.is_delete_marker,
-                payload_sha256: latest.payload_sha256.clone(),
-            }]);
-        }
-        let last_idx = latest.version_history.len().saturating_sub(1);
-        Ok(latest
-            .version_history
-            .iter()
+        let versions = latest.visible_versions();
+        let last_idx = versions.len().saturating_sub(1);
+        Ok(versions
+            .into_iter()
             .enumerate()
             .map(|(i, v)| ObjectVersionInfo {
                 version_id: v.version_id.clone(),
@@ -2058,55 +2088,26 @@ impl SimCluster {
         let commit_fence = lease.fence_token.max(max_seen_fence + 1);
         let tx_id = self.rng.gen_uuid_v4().to_string();
 
-        // Collect per-slot prior version histories when versioning is enabled.
-        let mut per_slot_history: BTreeMap<usize, Vec<VersionEntry>> = BTreeMap::new();
-        if keep_version_history {
-            let base_gen = current_latest.as_ref().map(|m| m.generation);
-            for (slot_idx, meta, _) in &found {
-                if Some(meta.generation) == base_gen {
-                    let mut hist = meta.version_history.clone();
-                    if hist.is_empty() {
-                        hist.push(VersionEntry {
-                            version_id: meta.version_id.clone(),
-                            generation: meta.generation,
-                            is_delete_marker: meta.is_delete_marker,
-                            orig_len: meta.orig_len,
-                            payload_sha256: meta.payload_sha256.clone(),
-                            shard_sha256: meta.shard_sha256.clone(),
-                        });
-                    }
-                    per_slot_history.insert(*slot_idx, hist);
-                }
-            }
-        }
+        let base_history = if keep_version_history {
+            current_latest
+                .as_ref()
+                .map(XlMeta::visible_versions)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let local_metas: BTreeMap<_, _> =
+            found.iter().map(|(slot, meta, _)| (*slot, meta)).collect();
 
         // Handle permanent deletion of a specific historical version (`DeleteObject(versionId)`).
         if let Some(target_ver) = remove_version_id {
-            let Some(cur) = current_latest else {
-                lock_client.release(&lease).await;
-                return Err(StoreError::NotFound(format!(
-                    "{resource}?versionId={target_ver}"
-                )));
-            };
-            let base_hist = if cur.version_history.is_empty() {
-                vec![VersionEntry {
-                    version_id: cur.version_id.clone(),
-                    generation: cur.generation,
-                    is_delete_marker: cur.is_delete_marker,
-                    orig_len: cur.orig_len,
-                    payload_sha256: cur.payload_sha256.clone(),
-                    shard_sha256: cur.shard_sha256.clone(),
-                }]
-            } else {
-                cur.version_history.clone()
-            };
-            if !base_hist.iter().any(|v| v.version_id == target_ver) {
+            if !base_history.iter().any(|v| v.version_id == target_ver) {
                 lock_client.release(&lease).await;
                 return Err(StoreError::NotFound(format!(
                     "{resource}?versionId={target_ver}"
                 )));
             }
-            let new_top = base_hist
+            let new_top = base_history
                 .iter()
                 .rfind(|v| v.version_id != target_ver)
                 .cloned();
@@ -2117,10 +2118,8 @@ impl SimCluster {
                 None => (self.rng.gen_uuid_v4().to_string(), String::new()),
             };
             for (node_id, drive_idx, global_idx) in &slots {
-                let mut slot_hist = per_slot_history
-                    .get(global_idx)
-                    .cloned()
-                    .unwrap_or_else(|| base_hist.clone());
+                let mut slot_hist =
+                    history_for_drive(&base_history, local_metas.get(global_idx).copied());
                 slot_hist.retain(|v| v.version_id != target_ver);
                 let meta = match slot_hist.last() {
                     Some(top) => XlMeta {
@@ -2173,6 +2172,7 @@ impl SimCluster {
                     next_gen,
                     out_ver,
                     out_sha,
+                    true,
                     req_payloads,
                     &lock_client,
                     &lease,
@@ -2204,10 +2204,8 @@ impl SimCluster {
                 (s.bytes.clone(), s.sha256_hex.clone())
             };
             let version_history = if keep_version_history {
-                let mut hist = per_slot_history
-                    .get(global_idx)
-                    .cloned()
-                    .unwrap_or_default();
+                let mut hist =
+                    history_for_drive(&base_history, local_metas.get(global_idx).copied());
                 hist.push(VersionEntry {
                     version_id: version_id.clone(),
                     generation: next_gen,
@@ -2256,6 +2254,7 @@ impl SimCluster {
             next_gen,
             version_id,
             payload_sha256,
+            false,
             req_payloads,
             &lock_client,
             &lease,
@@ -2274,6 +2273,7 @@ impl SimCluster {
         next_gen: u64,
         version_id: String,
         payload_sha256: String,
+        preserve_version_data: bool,
         req_payloads: Vec<(String, usize, Vec<u8>)>,
         lock_client: &QuorumLockClient,
         lease: &crate::lock::DistributedLease,
@@ -2297,7 +2297,7 @@ impl SimCluster {
             }));
         }
         let mut stage_results = vec![None; req_payloads.len()];
-        while let Some(Ok((ord, node_id, drive_idx, res))) = stage_join.join_next().await {
+        for (ord, node_id, drive_idx, res) in stage_join.join_all().await {
             stage_results[ord] = Some((node_id, drive_idx, res));
         }
 
@@ -2359,7 +2359,7 @@ impl SimCluster {
             }));
         }
         let mut commit_results = vec![None; req_payloads.len()];
-        while let Some(Ok((ord, node_id, drive_idx, res))) = commit_join.join_next().await {
+        for (ord, node_id, drive_idx, res) in commit_join.join_all().await {
             commit_results[ord] = Some((node_id, drive_idx, res));
         }
 
@@ -2459,6 +2459,7 @@ impl SimCluster {
                 key: key.to_string(),
                 failed_generation: next_gen,
                 failed_version_id: version_id.clone(),
+                preserve_version_data,
             };
             let rb_bytes = serde_json::to_vec(&rb).expect("serialize RollbackMetaReq");
             let _ = self
@@ -2779,6 +2780,7 @@ impl SimCluster {
                     by_key.entry(meta.key.clone()).or_default().push(meta);
                 }
                 for ck in resp.corrupt_keys {
+                    by_key.entry(ck.clone()).or_default();
                     *corrupt_by_key.entry(ck).or_insert(0) += 1;
                 }
             }
@@ -2794,6 +2796,12 @@ impl SimCluster {
         let mut out = Vec::new();
         for (key, metas) in by_key {
             let key_unknown = unreachable + corrupt_by_key.get(&key).copied().unwrap_or(0);
+            if key_unknown >= self.topology.write_quorum {
+                return Err(StoreError::ReadQuorumNotMet {
+                    healthy: self.topology.total_drives - key_unknown,
+                    required: self.topology.read_quorum,
+                });
+            }
             let mut by_ver: BTreeMap<(u64, u64, String), Vec<&XlMeta>> = BTreeMap::new();
             for meta in &metas {
                 by_ver
@@ -3085,6 +3093,12 @@ impl SimCluster {
         let mut last_renewed = self.clock.now_instant();
         let (healthy_responded, _corrupt_meta, found) =
             self.read_all_metas(via_node, bucket, key, true, None).await;
+        if healthy_responded < self.topology.read_quorum {
+            return Err(StoreError::ReadQuorumNotMet {
+                healthy: healthy_responded,
+                required: self.topology.read_quorum,
+            });
+        }
         if found.is_empty() {
             return Ok(0);
         }
@@ -3204,6 +3218,17 @@ impl SimCluster {
             };
             let mut repaired_meta = canonical.clone();
             repaired_meta.shard_index = global_idx;
+            if !canonical.version_history.is_empty() {
+                let local = found
+                    .iter()
+                    .find(|(slot, _, _)| *slot == global_idx)
+                    .map(|(_, meta, _)| meta);
+                repaired_meta.version_history =
+                    history_for_drive(&canonical.version_history, local);
+                if let Some(top) = repaired_meta.version_history.last_mut() {
+                    top.shard_sha256.clone_from(&shard_sha256);
+                }
+            }
             repaired_meta.shard_sha256 = shard_sha256;
 
             let req = HealWriteReq {
@@ -3708,6 +3733,7 @@ mod tests {
             key: "obj".into(),
             failed_generation: 2,
             failed_version_id: "failed-g2".into(),
+            preserve_version_data: false,
         };
         cluster
             .network
@@ -3951,6 +3977,118 @@ mod tests {
             .await
             .expect("If-Match against committed v1 must succeed");
         assert!(ok_cas.generation > p1.generation + 1);
+    }
+
+    #[tokio::test]
+    async fn list_fails_closed_when_only_corrupt_metadata_observes_a_key() {
+        let cluster = SimCluster::new(TopologyKind::OneByOne.spec(), 76);
+        cluster
+            .put_object("n1", "bkt", "obj", b"acked", PutConditions::default())
+            .await
+            .unwrap();
+        assert!(cluster.inject_xl_meta_bitrot("n1", 0, "bkt", "obj"));
+        assert!(matches!(
+            cluster.list_objects("n1", "bkt").await,
+            Err(StoreError::ReadQuorumNotMet { .. })
+        ));
+        assert!(matches!(
+            cluster.heal_object("n1", "bkt", "obj").await,
+            Err(StoreError::ReadQuorumNotMet { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn deleting_the_only_version_leaves_no_visible_marker() {
+        let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 77);
+        let put = cluster
+            .put_object_versioned("n1", "bkt", "obj", b"v1", PutConditions::default())
+            .await
+            .unwrap();
+        cluster
+            .delete_object_version("n1", "bkt", "obj", &put.version_id)
+            .await
+            .unwrap();
+        assert!(
+            cluster
+                .list_object_versions("n1", "bkt", "obj")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let next = cluster
+            .put_object_versioned("n1", "bkt", "obj", b"v2", PutConditions::default())
+            .await
+            .unwrap();
+        let versions = cluster
+            .list_object_versions("n1", "bkt", "obj")
+            .await
+            .unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].version_id, next.version_id);
+    }
+
+    #[tokio::test]
+    async fn degraded_versioned_write_preserves_history_on_rejoining_drives() {
+        let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 78);
+        cluster.set_drive_offline("n1", 0, true);
+        cluster.set_drive_offline("n1", 1, true);
+        let v1 = cluster
+            .put_object_versioned("n2", "bkt", "obj", b"v1", PutConditions::default())
+            .await
+            .unwrap();
+        cluster.set_drive_offline("n1", 0, false);
+        cluster.set_drive_offline("n1", 1, false);
+        let v2 = cluster
+            .put_object_versioned("n2", "bkt", "obj", b"v2", PutConditions::default())
+            .await
+            .unwrap();
+        let versions = cluster
+            .list_object_versions("n1", "bkt", "obj")
+            .await
+            .unwrap();
+        assert_eq!(
+            versions.iter().map(|v| &v.version_id).collect::<Vec<_>>(),
+            vec![&v1.version_id, &v2.version_id]
+        );
+        assert_eq!(
+            cluster
+                .get_object_version("n1", "bkt", "obj", &v1.version_id)
+                .await
+                .unwrap()
+                .payload,
+            b"v1"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_version_delete_preserves_shards_for_surviving_versions() {
+        let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 79);
+        let v1 = cluster
+            .put_object_versioned("n1", "bkt", "obj", b"v1", PutConditions::default())
+            .await
+            .unwrap();
+        let v2 = cluster
+            .put_object_versioned("n1", "bkt", "obj", b"v2", PutConditions::default())
+            .await
+            .unwrap();
+        cluster
+            .crashes
+            .arm_count(CrashPoint::RenameAfterDataRename, "bkt/obj", 3);
+        assert!(matches!(
+            cluster
+                .delete_object_version("n1", "bkt", "obj", &v1.version_id)
+                .await,
+            Err(StoreError::WriteQuorumNotMet { .. })
+        ));
+        for (node, drive, _) in cluster.drive_slots() {
+            assert!(
+                cluster.nodes[&node].disks[drive]
+                    .read_file(&format!("bkt/obj/{}/part.1", v2.version_id))
+                    .await
+                    .is_ok(),
+                "{node}:data{drive} lost the acknowledged shard"
+            );
+        }
     }
 
     #[tokio::test]

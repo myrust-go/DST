@@ -230,6 +230,7 @@ impl Drop for WaiterGuard {
 /// when `auto_advance` is enabled for lightweight sequential tests).
 #[derive(Clone, Debug)]
 pub struct SimClock {
+    waiter_added: Arc<Notify>,
     inner: Arc<Mutex<SimClockInner>>,
     node_id: Option<String>,
     auto_advance: bool,
@@ -247,6 +248,7 @@ impl SimClock {
     /// Create a new simulation clock starting at an explicit UNIX millisecond epoch.
     pub fn with_epoch_ms(base_unix_ms: i64) -> Self {
         Self {
+            waiter_added: Arc::new(Notify::new()),
             inner: Arc::new(Mutex::new(SimClockInner {
                 base_unix_ms,
                 now_ns: 0,
@@ -275,6 +277,7 @@ impl SimClock {
     /// applying that node's injected wall-clock skew and monotonic drift.
     pub fn for_node(&self, node_id: impl Into<String>) -> Self {
         Self {
+            waiter_added: Arc::clone(&self.waiter_added),
             inner: Arc::clone(&self.inner),
             node_id: Some(node_id.into()),
             auto_advance: self.auto_advance,
@@ -405,21 +408,46 @@ impl SimClock {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let handle = tokio::spawn(fut);
-        while !handle.is_finished() {
-            for _ in 0..32 {
-                tokio::task::yield_now().await;
-                if handle.is_finished() {
-                    break;
+        let mut handle = tokio::spawn(fut);
+        let mut idle_yields = 0usize;
+        let mut last_waiters = self.waiter_count();
+        loop {
+            if handle.is_finished() {
+                return handle
+                    .await
+                    .expect("discrete-event driven task panicked or cancelled");
+            }
+            tokio::task::yield_now().await;
+            if handle.is_finished() {
+                return handle
+                    .await
+                    .expect("discrete-event driven task panicked or cancelled");
+            }
+            let cur_waiters = self.waiter_count();
+            if cur_waiters != last_waiters {
+                last_waiters = cur_waiters;
+                idle_yields = 0;
+                continue;
+            }
+            idle_yields += 1;
+            // Allow freshly spawned child tasks to poll and register timers before advancing.
+            if idle_yields >= 4 {
+                let added = self.waiter_added.notified();
+                tokio::pin!(added);
+                added.as_mut().enable();
+                if self.advance_to_next_waiter().is_some() {
+                    idle_yields = 0;
+                    last_waiters = self.waiter_count();
+                } else {
+                    // Runnable work can register its first timer after any number of yields.
+                    tokio::select! {
+                        biased;
+                        out = &mut handle => return out.expect("discrete-event driven task panicked or cancelled"),
+                        () = &mut added => idle_yields = 0,
+                    }
                 }
             }
-            if !handle.is_finished() {
-                self.advance_to_next_waiter();
-            }
         }
-        handle
-            .await
-            .expect("discrete-event driven task panicked or cancelled")
     }
 
     /// Advance simulated time by `delta` and wake any timers whose deadline has passed.
@@ -647,6 +675,7 @@ impl Clock for SimClock {
                 waiter_id,
             }
         };
+        self.waiter_added.notify_waiters();
         notified.await;
     }
 }
@@ -717,6 +746,22 @@ mod tests {
 
         assert_eq!(fast_global_ms, 8_000);
         assert_eq!(slow_global_ms, 12_500);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn driver_wakes_when_workload_registers_its_first_timer_late() {
+        let clock = SimClock::new();
+        let worker_clock = clock.clone();
+        let driven = clock.drive_to_completion(async move {
+            for _ in 0..32 {
+                tokio::task::yield_now().await;
+            }
+            worker_clock.sleep(Duration::from_millis(7)).await;
+        });
+        tokio::time::timeout(Duration::from_secs(1), driven)
+            .await
+            .expect("the timer driver stalled");
+        assert_eq!(clock.global_instant().as_millis(), 7);
     }
 
     #[tokio::test]

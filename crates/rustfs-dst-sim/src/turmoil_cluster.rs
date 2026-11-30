@@ -692,7 +692,7 @@ pub fn run_turmoil_tcp_quorum_sim(nodes: usize, seed: u64) -> Result<TurmoilClus
             }
 
             let mut staged = Vec::new();
-            while let Some(Ok((idx, addr, res))) = stage_set.join_next().await {
+            for (idx, addr, res) in stage_set.join_all().await {
                 if let Ok(resp) = res
                     && resp.method == "ok"
                 {
@@ -717,7 +717,7 @@ pub fn run_turmoil_tcp_quorum_sim(nodes: usize, seed: u64) -> Result<TurmoilClus
             }
 
             let mut applied = Vec::new();
-            while let Some(Ok((addr, res))) = commit_set.join_next().await {
+            for (addr, res) in commit_set.join_all().await {
                 if let Ok(resp) = res
                     && resp.method == "ok"
                 {
@@ -786,7 +786,7 @@ pub fn run_turmoil_tcp_quorum_sim(nodes: usize, seed: u64) -> Result<TurmoilClus
             }
             let mut by_gen: BTreeMap<u64, Vec<(TurmoilShardMeta, Vec<u8>)>> = BTreeMap::new();
             let mut responded = 0usize;
-            while let Some(Ok(res)) = join_set.join_next().await {
+            for res in join_set.join_all().await {
                 if let Ok(resp) = res {
                     responded += 1;
                     if resp.method == "found"
