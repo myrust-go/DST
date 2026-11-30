@@ -15,6 +15,7 @@ self-test:
 determinism:
 	cargo run --release -p rustfs-dst-cli -- verify-determinism --topology 4x4 --seed 2026 --check-seed-diversity
 	cargo run --release -p rustfs-dst-cli -- verify-determinism --topology 3x2 --seed 2026 --check-seed-diversity
+	cargo run --release -p rustfs-dst-cli -- verify-determinism --topology 4x2 --seed 2026 --check-seed-diversity
 
 run-4x4:
 	cargo run --release -p rustfs-dst-cli -- run --scenario all --topology 4x4 --seeds 100
