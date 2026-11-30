@@ -2681,7 +2681,9 @@ pub async fn run_scanner_all_duties_concurrent_scenario(
     // Verify all 7 correctness invariants (INV-1..INV-7) & 6-source anti-vacuity!
     scanner.verify_invariants(oracle, true).await;
 
-    // Verify all clusters converged physically on disk after healing.
+    // All foreground writes and maintenance cycles have finished. Finalize any
+    // interrupted post-quorum cleanup before inspecting the recovered disk state.
+    site_a.sweep_tmp_orphans(&nodes[0]).await;
     let errs_a = site_a
         .verify_cluster_convergence("bkt-heal", &["mrf-target".to_string()])
         .await;
@@ -3271,7 +3273,9 @@ pub async fn run_scanner_drive_replacement_and_unrecoverable_bitrot_scenario(
         );
     }
 
-    // Check wiped drive was physically rebuilt for every healthy object!
+    // The replacement drive has rejoined and the final repair cycle is quiescent.
+    site_a.sweep_tmp_orphans(&slots[0].0).await;
+    // Check wiped drive was physically rebuilt for every healthy object.
     let conv = site_a
         .verify_cluster_convergence("bkt-replace", &healthy_keys)
         .await;
