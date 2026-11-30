@@ -40,6 +40,8 @@ pub enum LockError {
         granted: usize,
         quorum: usize,
     },
+    #[error("lease validity window elapsed while acquiring {resource}")]
+    LeaseExpired { resource: String },
     #[error("lock contention on {resource}")]
     Contended { resource: String },
 }
@@ -310,6 +312,10 @@ impl QuorumLockClient {
         lease_ms: u64,
         use_wall_clock: bool,
     ) -> Result<DistributedLease, LockError> {
+        // Any grant starts after the first request. Budget the exchange against
+        // the fastest possible voter, including time spent on replies and cleanup.
+        let clock = self.network.clock();
+        let valid_until = clock.earliest_monotonic_expiry(Duration::from_millis(lease_ms));
         let req = LockAcquireReq {
             resource: resource.to_string(),
             owner: owner.to_string(),
@@ -390,6 +396,23 @@ impl QuorumLockClient {
             }
         }
         if succeeded {
+            if clock.global_instant() >= valid_until {
+                for (peer, grant_token) in &grants {
+                    if confirmed.contains(peer) {
+                        self.end_lease(
+                            peer,
+                            resource,
+                            owner,
+                            *grant_token,
+                            METHOD_LOCK_CANCEL_GRANT,
+                        )
+                        .await;
+                    }
+                }
+                return Err(LockError::LeaseExpired {
+                    resource: resource.to_string(),
+                });
+            }
             return Ok(DistributedLease {
                 resource: resource.to_string(),
                 owner: owner.to_string(),
@@ -446,6 +469,33 @@ impl QuorumLockClient {
 mod tests {
     use super::*;
     use rustfs_dst_runtime::rng::SimRng;
+
+    #[tokio::test]
+    async fn confirmations_delayed_past_the_lease_cannot_grant_ownership() {
+        use crate::ecstore::SimCluster;
+        use crate::topology::TopologyKind;
+        use rustfs_dst_runtime::network::LinkFaultProfile;
+
+        let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 2026);
+        cluster.network.set_link_profile(
+            "n3",
+            "n1",
+            LinkFaultProfile {
+                min_delay_ms: 6,
+                max_delay_ms: 6,
+                ..Default::default()
+            },
+        );
+        let client = cluster.lock_client("n1");
+        let expired = client.acquire("key", "slow", 10, false).await;
+        assert!(
+            matches!(expired, Err(LockError::LeaseExpired { .. })),
+            "expected the delayed confirmation to exhaust the lease: {expired:?}"
+        );
+
+        cluster.network.heal_all();
+        assert!(client.acquire("key", "next", 10, false).await.is_ok());
+    }
 
     #[tokio::test]
     async fn failed_quorum_acquisition_cancels_the_tentative_grant() {

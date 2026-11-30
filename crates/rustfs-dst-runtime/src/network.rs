@@ -184,6 +184,11 @@ impl SimNetwork {
             .clone()
     }
 
+    /// Clock driving transport delays and their shared simulation timeline.
+    pub fn clock(&self) -> &SimClock {
+        &self.clock
+    }
+
     /// Register an RPC handler for `node_id`.
     pub fn register(&self, node_id: impl Into<NodeId>, handler: Arc<dyn RpcHandler>) {
         let mut inner = self.inner.lock().expect("SimNetwork lock poisoned");
