@@ -1280,7 +1280,7 @@ async fn scenario_erasure_quorum(
             &p_create_a,
             PutConditions {
                 if_none_match_any: true,
-                if_match_sha256: None,
+                ..Default::default()
             },
         ),
         cluster.put_object(
@@ -1290,7 +1290,7 @@ async fn scenario_erasure_quorum(
             &p_create_b,
             PutConditions {
                 if_none_match_any: true,
-                if_match_sha256: None,
+                ..Default::default()
             },
         ),
     );
@@ -1334,7 +1334,7 @@ async fn scenario_erasure_quorum(
             &p_cas_a,
             PutConditions {
                 if_match_sha256: Some(expected_etag.clone()),
-                if_none_match_any: false,
+                ..Default::default()
             },
         ),
         cluster.put_object(
@@ -1344,7 +1344,7 @@ async fn scenario_erasure_quorum(
             &p_cas_b,
             PutConditions {
                 if_match_sha256: Some(expected_etag),
-                if_none_match_any: false,
+                ..Default::default()
             },
         ),
         cluster.get_object(&nodes[2 % nodes.len()], bucket, cas_key),

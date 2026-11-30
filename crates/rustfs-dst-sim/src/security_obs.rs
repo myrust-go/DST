@@ -387,8 +387,8 @@ pub async fn run_oidc_sts_scenario(
         expected_iss,
         expected_aud,
         "carol",
-        now - 1_000,
-        now + 60_000,
+        now_rot - 1_000,
+        now_rot + 60_000,
         "readwrite",
     );
     let wrong_aud_current_key = JwtToken::sign(
@@ -397,15 +397,15 @@ pub async fn run_oidc_sts_scenario(
         expected_iss,
         "other-service",
         "carol",
-        now - 1_000,
-        now + 60_000,
+        now_rot - 1_000,
+        now_rot + 60_000,
         "readwrite",
     );
     let minimal_assume =
-        discovery_sufficient(&minimal_doc) && validate(&carol, now, &jwks_cache, &revoked_subs);
+        discovery_sufficient(&minimal_doc) && validate(&carol, now_rot, &jwks_cache, &revoked_subs);
     let empty_rejected = !discovery_sufficient(&empty_doc);
     let wrong_aud_still_rejected = discovery_sufficient(&minimal_doc)
-        && !validate(&wrong_aud_current_key, now, &jwks_cache, &revoked_subs);
+        && !validate(&wrong_aud_current_key, now_rot, &jwks_cache, &revoked_subs);
     probes.always(
         "oidc.minimal_issuer_jwks_discovery_allows_assume_role",
         minimal_assume && empty_rejected && wrong_aud_still_rejected,
