@@ -51,6 +51,22 @@ pub enum FaultAction {
     DriveOnline { node: String, drive_idx: usize },
     /// Inject a wall-clock skew jump on a node.
     ClockSkew { node: String, skew_ms: i64 },
+    /// Inject silent bitrot on a shard stored on `(node, drive_idx)`.
+    BitrotShard { node: String, drive_idx: usize },
+    /// Inject 1-byte tail truncation on a shard stored on `(node, drive_idx)`.
+    TailTruncateShard { node: String, drive_idx: usize },
+    /// Wipe an entire drive to simulate bare-drive replacement.
+    WipeDrive { node: String, drive_idx: usize },
+    /// Inject gray-failure latency slowdown on a single drive (`factor > 1`).
+    DriveGraySlow {
+        node: String,
+        drive_idx: usize,
+        factor: u32,
+    },
+    /// Constrain a drive to trigger `ENOSPC` on new writes while still permitting deletes.
+    DriveEnospc { node: String, drive_idx: usize },
+    /// Toggle a remote replication or cold-tier target outage.
+    RemoteTargetOutage { target: String, down: bool },
     /// Heal all network partitions, restart downed nodes, bring drives online, clear clock skew.
     HealAll,
 }
@@ -85,6 +101,69 @@ impl SwizzleClogScheduler {
         }
         plan.push(FaultAction::HealAll);
         plan
+    }
+
+    /// Generate an expanded deterministic chaos plan tailored for concurrent
+    /// 6-duty Data Scanner testing (includes silent bitrot, tail truncation,
+    /// gray-slow drives, drive wipe/online, ENOSPC, and remote target outages).
+    pub fn generate_scanner_chaos_plan(
+        &self,
+        steps: usize,
+        targets: &[String],
+    ) -> Vec<FaultAction> {
+        let mut plan = Vec::with_capacity(steps + 1);
+        for step in 0..steps {
+            if step > 0 && step % 6 == 5 {
+                plan.push(FaultAction::HealAll);
+                continue;
+            }
+            plan.push(self.next_scanner_action(targets));
+        }
+        plan.push(FaultAction::HealAll);
+        plan
+    }
+
+    fn next_scanner_action(&self, targets: &[String]) -> FaultAction {
+        let n = self.nodes.len();
+        if n == 0 {
+            return FaultAction::HealAll;
+        }
+        let d = self.drives_per_node.max(1);
+        match self.rng.gen_range_usize(14) {
+            0..=7 => self.next_action(),
+            8 => FaultAction::DriveOnline {
+                node: self.nodes[self.rng.gen_range_usize(n)].clone(),
+                drive_idx: self.rng.gen_range_usize(d),
+            },
+            9 => FaultAction::BitrotShard {
+                node: self.nodes[self.rng.gen_range_usize(n)].clone(),
+                drive_idx: self.rng.gen_range_usize(d),
+            },
+            10 => FaultAction::TailTruncateShard {
+                node: self.nodes[self.rng.gen_range_usize(n)].clone(),
+                drive_idx: self.rng.gen_range_usize(d),
+            },
+            11 => FaultAction::DriveGraySlow {
+                node: self.nodes[self.rng.gen_range_usize(n)].clone(),
+                drive_idx: self.rng.gen_range_usize(d),
+                factor: (2 + self.rng.gen_range_usize(6)) as u32,
+            },
+            12 => FaultAction::DriveEnospc {
+                node: self.nodes[self.rng.gen_range_usize(n)].clone(),
+                drive_idx: self.rng.gen_range_usize(d),
+            },
+            _ => {
+                let target = if targets.is_empty() {
+                    "remote-target".to_string()
+                } else {
+                    targets[self.rng.gen_range_usize(targets.len())].clone()
+                };
+                FaultAction::RemoteTargetOutage {
+                    target,
+                    down: self.rng.gen_bool(0.6),
+                }
+            }
+        }
     }
 
     fn next_action(&self) -> FaultAction {

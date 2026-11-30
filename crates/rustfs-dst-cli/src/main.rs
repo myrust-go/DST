@@ -76,12 +76,18 @@ enum Command {
     ListScenarios,
 }
 
-fn parse_scenarios(raw: &str) -> Result<Vec<ScenarioKind>, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
+fn parse_scenario_token(token: &str) -> Result<Vec<ScenarioKind>, String> {
+    match token.trim().to_ascii_lowercase().as_str() {
         "all" => Ok(ScenarioKind::ALL.to_vec()),
         "core" => Ok(ScenarioKind::CORE.to_vec()),
         "enterprise" => Ok(ScenarioKind::ENTERPRISE.to_vec()),
         "scanner" => Ok(ScenarioKind::SCANNER.to_vec()),
+        "scanner-concurrent" => Ok(vec![
+            ScenarioKind::ScannerAllDutiesConcurrent,
+            ScenarioKind::ScannerCrossDutyOrderingChaos,
+            ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot,
+        ]),
+        "scanner-perf" => Ok(vec![ScenarioKind::ScannerFgIoIsolationAndBudget]),
         "composite" => Ok(ScenarioKind::COMPOSITE.to_vec()),
         "gaps" => Ok(ScenarioKind::GAPS.to_vec()),
         "replication" => Ok(vec![
@@ -122,11 +128,20 @@ fn parse_scenarios(raw: &str) -> Result<Vec<ScenarioKind>, String> {
             ScenarioKind::CapacityQuota,
             ScenarioKind::OnDemandMigration,
         ]),
-        _ => raw
-            .split(',')
-            .map(str::parse::<ScenarioKind>)
-            .collect::<Result<Vec<_>, _>>(),
+        single => single.parse::<ScenarioKind>().map(|sc| vec![sc]),
     }
+}
+
+fn parse_scenarios(raw: &str) -> Result<Vec<ScenarioKind>, String> {
+    let mut out = Vec::new();
+    for token in raw.split(',') {
+        for sc in parse_scenario_token(token)? {
+            if !out.contains(&sc) {
+                out.push(sc);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn seed_range(start_seed: u64, count: u64) -> Result<RangeInclusive<u64>, &'static str> {
@@ -382,5 +397,28 @@ mod tests {
         assert_eq!(report.seed, 55);
         assert_eq!(report.violations[0].invariant, "simulation_panic");
         assert_eq!(report.violations[0].detail, "initial write failed");
+    }
+
+    #[test]
+    fn parses_scanner_scenario_group_aliases_without_duplicates() {
+        let concurrent = parse_scenarios("scanner-concurrent").expect("scanner-concurrent");
+        assert_eq!(
+            concurrent,
+            vec![
+                ScenarioKind::ScannerAllDutiesConcurrent,
+                ScenarioKind::ScannerCrossDutyOrderingChaos,
+                ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot,
+            ]
+        );
+
+        let perf = parse_scenarios("scanner-perf").expect("scanner-perf");
+        assert_eq!(perf, vec![ScenarioKind::ScannerFgIoIsolationAndBudget]);
+
+        let combined =
+            parse_scenarios("scanner-concurrent,scanner-perf,scanner").expect("combined aliases");
+        assert_eq!(combined.len(), ScenarioKind::SCANNER.len());
+        for expected in ScenarioKind::SCANNER {
+            assert!(combined.contains(&expected), "missing {expected:?}");
+        }
     }
 }

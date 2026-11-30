@@ -24,6 +24,8 @@ pub mod oracle;
 pub mod pools;
 pub mod replication;
 pub mod scanner;
+pub mod scanner_engine;
+pub mod scanner_perf;
 pub mod scenarios;
 pub mod security_obs;
 pub mod topology;
