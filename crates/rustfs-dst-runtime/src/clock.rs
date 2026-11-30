@@ -237,6 +237,18 @@ pub struct SimClock {
 }
 
 impl SimClock {
+    const MAX_DRIFT_PPM: i64 = 500_000;
+
+    /// Conservative global deadline for a lease granted after `start` on any
+    /// supported monotonic clock, including a voter running at maximum drift.
+    pub fn earliest_monotonic_expiry(start: SimInstant, ttl_ms: u64) -> SimInstant {
+        let max_rate = (1_000_000 + Self::MAX_DRIFT_PPM) as u128;
+        let global_ns = u128::from(ttl_ms) * 1_000_000 * 1_000_000 / max_rate;
+        start.saturating_add(Duration::from_nanos(
+            u64::try_from(global_ns).unwrap_or(u64::MAX),
+        ))
+    }
+
     /// Fixed default simulation epoch: `2026-01-01T00:00:00Z` in milliseconds.
     pub const DEFAULT_EPOCH_MS: i64 = 1_767_225_600_000;
 
@@ -301,9 +313,10 @@ impl SimClock {
             .node_accumulated_ns
             .entry(id.clone())
             .or_insert(cur_ns);
-        inner
-            .node_drift_ppm
-            .insert(id, drift_ppm.clamp(-500_000, 500_000));
+        inner.node_drift_ppm.insert(
+            id,
+            drift_ppm.clamp(-Self::MAX_DRIFT_PPM, Self::MAX_DRIFT_PPM),
+        );
     }
 
     /// Simulate an OS reboot on `node_id`, resetting its local `CLOCK_MONOTONIC`

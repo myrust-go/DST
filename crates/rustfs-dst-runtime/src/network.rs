@@ -130,6 +130,7 @@ struct SimNetworkInner {
     bytes_by_method: BTreeMap<String, u64>,
     trace: Vec<NetworkTraceEvent>,
     seq: u64,
+    request_id: u64,
 }
 
 /// Deterministic in-memory virtual network fabric for RustFS inter-node RPCs.
@@ -164,10 +165,25 @@ impl SimNetwork {
                 bytes_by_method: BTreeMap::new(),
                 trace: Vec::new(),
                 seq: 0,
+                request_id: 0,
             })),
             clock,
             rng,
         }
+    }
+
+    pub fn clock(&self) -> &SimClock {
+        &self.clock
+    }
+
+    /// Allocate a deterministic request ID shared by all clients of this fabric.
+    pub fn next_request_id(&self) -> u64 {
+        let mut inner = self.inner.lock().expect("SimNetwork lock poisoned");
+        inner.request_id = inner
+            .request_id
+            .checked_add(1)
+            .expect("request IDs exhausted");
+        inner.request_id
     }
 
     /// Cap directed link bandwidth in bytes/sec (adds deterministic serialization delay).

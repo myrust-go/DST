@@ -26,7 +26,8 @@
 
 use crate::erasure::{encode, reconstruct, sha256_hex};
 use crate::lock::{
-    METHOD_LOCK_ACQUIRE, METHOD_LOCK_RELEASE, METHOD_LOCK_RENEW, NodeLockService, QuorumLockClient,
+    METHOD_LOCK_ACQUIRE, METHOD_LOCK_CANCEL, METHOD_LOCK_CONFIRM, METHOD_LOCK_RELEASE,
+    METHOD_LOCK_RENEW, NodeLockService, QuorumLockClient,
 };
 use crate::topology::TopologySpec;
 use async_trait::async_trait;
@@ -1051,9 +1052,8 @@ impl NodeRpcServer {
 impl RpcHandler for NodeRpcServer {
     async fn handle(&self, from: &str, request: RpcFrame) -> Result<RpcFrame, NetError> {
         match request.method.as_str() {
-            METHOD_LOCK_ACQUIRE | METHOD_LOCK_RENEW | METHOD_LOCK_RELEASE => {
-                self.locks.handle(from, request).await
-            }
+            METHOD_LOCK_ACQUIRE | METHOD_LOCK_CONFIRM | METHOD_LOCK_CANCEL | METHOD_LOCK_RENEW
+            | METHOD_LOCK_RELEASE => self.locks.handle(from, request).await,
             METHOD_DISK_STAGE => {
                 let req: CommitShardReq = serde_json::from_slice(&request.payload)
                     .map_err(|e| NetError::Io(e.to_string()))?;
