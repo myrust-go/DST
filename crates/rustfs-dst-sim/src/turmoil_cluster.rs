@@ -786,18 +786,16 @@ pub fn run_turmoil_tcp_quorum_sim(nodes: usize, seed: u64) -> Result<TurmoilClus
             }
             let mut by_gen: BTreeMap<u64, Vec<(TurmoilShardMeta, Vec<u8>)>> = BTreeMap::new();
             let mut responded = 0usize;
-            for res in join_set.join_all().await {
-                if let Ok(resp) = res {
-                    responded += 1;
-                    if resp.method == "found"
-                        && let Ok(parsed) = serde_json::from_slice::<ShardGetResp>(&resp.payload)
-                        && sha256_hex(&parsed.shard_bytes) == parsed.meta.shard_sha256
-                    {
-                        by_gen
-                            .entry(parsed.meta.generation)
-                            .or_default()
-                            .push((parsed.meta, parsed.shard_bytes));
-                    }
+            for resp in join_set.join_all().await.into_iter().flatten() {
+                responded += 1;
+                if resp.method == "found"
+                    && let Ok(parsed) = serde_json::from_slice::<ShardGetResp>(&resp.payload)
+                    && sha256_hex(&parsed.shard_bytes) == parsed.meta.shard_sha256
+                {
+                    by_gen
+                        .entry(parsed.meta.generation)
+                        .or_default()
+                        .push((parsed.meta, parsed.shard_bytes));
                 }
             }
             if responded < quorum {
