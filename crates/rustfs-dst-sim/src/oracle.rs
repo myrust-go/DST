@@ -393,9 +393,10 @@ impl ConsistencyOracle {
             .insert(resource.to_string(), (owner.to_string(), fence_token));
     }
 
-    pub fn record_lock_released(&mut self, resource: &str, owner: &str) {
-        if let Some((existing, _)) = self.active_locks.get(resource)
+    pub fn record_lock_released(&mut self, resource: &str, owner: &str, fence_token: u64) {
+        if let Some((existing, active_fence)) = self.active_locks.get(resource)
             && existing == owner
+            && *active_fence == fence_token
         {
             self.active_locks.remove(resource);
         }
@@ -530,10 +531,20 @@ mod tests {
     }
 
     #[test]
+    fn stale_same_owner_release_preserves_mutual_exclusion_tracking() {
+        let mut oracle = ConsistencyOracle::new(ProbeRegistry::new());
+        oracle.check_lock_acquired("key", "owner", 1);
+        oracle.check_lock_acquired("key", "owner", 2);
+        oracle.record_lock_released("key", "owner", 1);
+        oracle.check_lock_acquired("key", "contender", 3);
+        assert_eq!(oracle.violations()[0].invariant, "lock_mutual_exclusion");
+    }
+
+    #[test]
     fn lock_fence_token_must_strictly_increase_across_sequential_acquisitions() {
         let mut oracle = ConsistencyOracle::new(ProbeRegistry::new());
         oracle.check_lock_acquired("bkt/res", "owner-1", 5);
-        oracle.record_lock_released("bkt/res", "owner-1");
+        oracle.record_lock_released("bkt/res", "owner-1", 5);
         assert!(oracle.is_valid());
 
         // Post-release re-acquisition with equal or lower fence token must violate!

@@ -1997,7 +1997,7 @@ async fn scenario_distributed_lock_skew(
     // 3. Release lease1, advance monotonic clock past lease, verify owner-2 acquires
     // with strictly higher fence token (verified by ConsistencyOracle too!).
     c_maj.release(&lease1).await;
-    oracle.record_lock_released(resource, "owner-1");
+    oracle.record_lock_released(resource, "owner-1", lease1.fence_token);
     cluster.clock.advance(Duration::from_secs(4));
 
     let lease2 = c_min
@@ -2065,7 +2065,7 @@ async fn scenario_distributed_lock_skew(
     oracle.check_get_result(&fenced_full, &verified);
 
     c_min.release(&lease2).await;
-    oracle.record_lock_released(resource, "owner-2");
+    oracle.record_lock_released(resource, "owner-2", lease2.fence_token);
     ops += 3;
 
     // 5. Negative control: a wall-clock lease MUST expire when skew jumps past

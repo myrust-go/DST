@@ -155,6 +155,15 @@ fn global_duration_ns(local_ns: u64, ppm: i64) -> u64 {
 }
 
 impl SimClock {
+    const MAX_DRIFT_PPM: i64 = 500_000;
+
+    /// Earliest global duration in which a peer clock can exhaust the given TTL.
+    pub fn minimum_global_ttl(ttl: Duration) -> Duration {
+        let fastest = (1_000_000 + Self::MAX_DRIFT_PPM) as u128;
+        let ns = ttl.as_nanos() * 1_000_000 / fastest;
+        Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))
+    }
+
     /// Fixed default simulation epoch: `2026-01-01T00:00:00Z` in milliseconds.
     pub const DEFAULT_EPOCH_MS: i64 = 1_767_225_600_000;
 
@@ -214,9 +223,10 @@ impl SimClock {
             .node_accumulated_ns
             .entry(id.clone())
             .or_insert(cur_ns);
-        inner
-            .node_drift_ppm
-            .insert(id, drift_ppm.clamp(-500_000, 500_000));
+        inner.node_drift_ppm.insert(
+            id,
+            drift_ppm.clamp(-Self::MAX_DRIFT_PPM, Self::MAX_DRIFT_PPM),
+        );
     }
 
     /// Reset all injected skews and drifts across all nodes without moving any
