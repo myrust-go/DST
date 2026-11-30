@@ -37,7 +37,7 @@ Inspired by FoundationDB's Flow simulator, Tokio [`turmoil`](https://github.com/
 |---|---|
 | [`rustfs-dst-runtime`](crates/rustfs-dst-runtime) | Unified traits (`Clock`, `RngSource`, `Network`, `DiskIo`, `RuntimeEnv`) with production implementations, deterministic in-memory simulators (`SimClock`, `SimRng`, `SimNetwork`, `SimDiskIo` with both clean un-fsynced drop and ALICE/CrashMonkey 4 KiB dirty-subset & 512 B sector-tear power-loss modes), Tokio `turmoil` virtual TCP adapter, and a compile-time `madsim` cfg hook. |
 | [`rustfs-dst-faults`](crates/rustfs-dst-faults) | Two-stage deterministic `Buggify` injector, zero-cost declarative macros (`dst_buggify!`, `dst_assert_always!`, `dst_assert_sometimes!`, `dst_assert_reachable!`, `dst_assert_unreachable!`), `CodeProbe` coverage tracker (`ProbeRegistry`) with live `unhit_must_hit()` gating and Antithesis-compatible JSONL output, drive-targeted `CrashPoint` registry, and `SwizzleClogScheduler`. |
-| [`rustfs-dst-sim`](crates/rustfs-dst-sim) | Standalone behavioral models of RustFS distributed erasure-coded storage (`SimECStore`) with GF(2^8) Cauchy Reed-Solomon, `xl.meta` atomic two-phase commit, crash-safe quorum locking with storage-node fencing, online healing, Turmoil TCP quorum tests, 35 scenarios, and a 6-invariant `ConsistencyOracle`. |
+| [`rustfs-dst-sim`](crates/rustfs-dst-sim) | Standalone behavioral models of RustFS distributed erasure-coded storage (`SimECStore`) with GF(2^8) Cauchy Reed-Solomon, `xl.meta` atomic two-phase commit, crash-safe quorum locking with storage-node fencing, online healing, Turmoil TCP quorum tests, 48 scenarios, and a 6-invariant `ConsistencyOracle`. |
 | [`rustfs-dst-cli`](crates/rustfs-dst-cli) | Parallel multi-seed runner (`rustfs-dst run`), single-seed bit-exact reproducer (`rustfs-dst repro`), and determinism prover (`rustfs-dst verify-determinism`). |
 
 ## Verified Invariants
@@ -62,7 +62,7 @@ cargo run --release -p rustfs-dst-cli -- verify-determinism --topology 4x4 --see
 cargo run --release -p rustfs-dst-cli -- verify-determinism --topology 3x2 --seed 2026
 cargo run --release -p rustfs-dst-cli -- verify-determinism --topology 4x2 --seed 2026
 
-# Run a multi-seed parallel DST campaign across all 35 scenarios
+# Run a multi-seed parallel DST campaign across all 48 scenarios
 cargo run --release -p rustfs-dst-cli -- run --scenario all --topology 4x4 --seeds 25
 cargo run --release -p rustfs-dst-cli -- run --scenario all --topology 3x2 --seeds 25
 cargo run --release -p rustfs-dst-cli -- run --scenario all --topology 4x2 --seeds 25
@@ -75,13 +75,18 @@ cargo run --release -p rustfs-dst-cli -- repro --scenario swizzle-clog-chaos --t
 
 | Topology | Nodes × Drives | Total Drives | Parity (`m`) | Data (`k`) | Read Quorum (`R`) | Write Quorum (`W`) |
 |---|---:|---:|---:|---:|---:|---:|
+| `1x1` | 1 × 1 | 1 | 0 | 1 | 1 | 1 |
+| `1x4` | 1 × 4 | 4 | 2 | 2 | 2 | 3 |
+| `3x1` | 3 × 1 | 3 | 1 | 2 | 2 | 2 |
 | `4x4` | 4 × 4 | 16 | 4 | 12 | 12 | 12 |
 | `3x2` | 3 × 2 | 6 | 3 | 3 | 3 | 4 |
 | `4x2` | 4 × 2 | 8 | 4 | 4 | 4 | 5 |
 
+`1x1` and `1x4` use the same names as the unmerged `feat/full-audit-hardening-and-advanced-dst` branch. The full campaign (`--scenario all`) is validated on `4x4`, `3x2`, and `4x2`. `--scenario gaps` is also validated on `1x1`, `1x4`, and `3x1`. Passing a gap scenario does not mean upstream `rustfs/rustfs` passed that issue.
+
 ## Documentation
 
-- [Complete 35-Scenario Coverage Matrix (7 Core + 19 Enterprise + 7 Scanner Chaos + 2 Composite)](docs/coverage-matrix.md)
+- [Coverage Matrix (7 Core + 19 Enterprise + 11 Scanner + 4 Composite + 7 Gap)](docs/coverage-matrix.md)
 - [Architecture & Upstream Trait Adoption Blueprint (`rustfs/rustfs`)](docs/architecture.md)
 - [Production-Code-Grounded `rustfs/rustfs` ↔ `rustfs/DST` Trait Refactoring & `cargo-fuzz` Engineering Blueprint (中文)](docs/production-dst-and-fuzz-blueprint.zh-CN.md)
 - [Simulation Backends: In-Process, Turmoil, Madsim & Antithesis](docs/antithesis.md)

@@ -13,19 +13,22 @@
 // limitations under the License.
 
 //! Integration test suite proving determinism and invariant preservation across
-//! all 35 RustFS DST scenarios (7 core + 19 enterprise + 7 scanner chaos + 2
-//! composite multi-pool scenarios) and official topologies (`4x4`, `3x2`, `4x2`).
+//! all RustFS DST scenarios (7 core + 19 enterprise + 11 scanner + 4 composite/hot-reload + 7 gap)
+//! and official topologies (`4x4`, `3x2`, `4x2`). Gap scenarios are also run on
+//! `1x1`, `1x4`, and `3x1`. Historical scenarios are not campaign-tested on those
+//! topologies; several of them index a second node.
 
 use rustfs_dst_sim::scenarios::{ScenarioKind, run_scenario};
 use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
-fn all_35_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 35);
+fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
+    assert_eq!(ScenarioKind::ALL.len(), 48);
+    assert_eq!(ScenarioKind::GAPS.len(), 7);
     assert_eq!(ScenarioKind::CORE.len(), 7);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
-    assert_eq!(ScenarioKind::SCANNER.len(), 7);
-    assert_eq!(ScenarioKind::COMPOSITE.len(), 2);
+    assert_eq!(ScenarioKind::SCANNER.len(), 11);
+    assert_eq!(ScenarioKind::COMPOSITE.len(), 4);
 
     for topo in [
         TopologyKind::FourByFour,
@@ -40,6 +43,24 @@ fn all_35_scenarios_pass_across_4x4_3x2_and_4x2() {
                 report.violations
             );
             assert!(!report.trace_sha256.is_empty());
+        }
+    }
+}
+
+#[test]
+fn gap_scenarios_pass_on_1x1_1x4_and_3x1() {
+    for topo in [
+        TopologyKind::OneByOne,
+        TopologyKind::OneByFour,
+        TopologyKind::ThreeByOne,
+    ] {
+        for scenario in ScenarioKind::GAPS {
+            let report = run_scenario(scenario, topo, 2026);
+            assert!(
+                report.passed,
+                "gap scenario {scenario} on {topo} failed: {:?}",
+                report.violations
+            );
         }
     }
 }

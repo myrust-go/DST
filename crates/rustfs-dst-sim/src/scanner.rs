@@ -51,6 +51,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+fn scanner_skips_internal_metadata(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    path.contains(".rustfs")
+        || name == "xl.meta"
+        || name.ends_with(".usage.json")
+        || name.ends_with(".usage-progress.json")
+}
+
 // ---------------------------------------------------------------------------
 // 1. Scanner Checkpoint Failover & SATB Convergence
 //    (#7108, #8494, #7964, #8461, #8457, #8618, #8141, #8297, #8888, #3118)
@@ -405,6 +413,15 @@ pub async fn run_scanner_checkpoint_failover_scenario(
         && follower.recovered_probes == 1
         && legacy_follower.paused_permanently
         && legacy_follower.recovered_probes == 0;
+    let latched_after_unplanned = legacy_follower.paused_permanently;
+    // A planned process restart clears the old controller's pause latch.
+    let mut restarted = FollowerRecoveryController::new(Some(5));
+    restarted
+        .poll_leader(&hb_net, &follower_node, &peer, &clock)
+        .await;
+    let follower_resumed_after_restart = follower_resumed_after_restart
+        && latched_after_unplanned
+        && restarted.recovered_probes == 1;
     cycle_id += 1;
     let next_cycle_can_start = yielded_on_max_dirs && final_outcome == CycleOutcome::Completed;
     trace.push(format!(
@@ -438,7 +455,7 @@ pub async fn run_scanner_checkpoint_failover_scenario(
     probes.always(
         "invariant.scanner_follower_survives_planned_restart",
         follower_resumed_after_restart && follower.retry_attempts > 5,
-        json!({"retry_attempts": follower.retry_attempts, "paused": follower.paused_permanently}),
+        json!({"retry_attempts": follower.retry_attempts, "paused": follower.paused_permanently, "latched_before_restart": latched_after_unplanned}),
     );
     probes.always(
         "invariant.scanner_resumes_after_cycle_max_directories",
@@ -1409,6 +1426,14 @@ pub async fn run_scanner_deep_bitrot_heal_scenario(
         .first()
         .is_some_and(|g| g.len() == wiped_count);
 
+    // A later return starts a separate generation.
+    let late_drive = slots[wiped_count].2;
+    batcher.on_drive_returned(late_drive, cluster.clock.now_instant());
+    cluster.clock.advance(Duration::from_secs(12));
+    batcher.poll_flush(cluster.clock.now_instant());
+    let late_drive_separate =
+        batcher.emitted_generations.len() == 2 && batcher.emitted_generations[1] == [late_drive];
+
     // Execute the single batched replacement heal pass across all 4 objects and verify
     // every wiped drive is reconstructed back to 100% convergence!
     let mut replacement_healed_a = 0usize;
@@ -1443,6 +1468,7 @@ pub async fn run_scanner_deep_bitrot_heal_scenario(
         && healed_c == 1
         && healed_d == 1
         && replacement_healed_a == wiped_count
+        && late_drive_separate
         && coalesced_all_wiped
         && post_replace_conv_errors.is_empty();
 
@@ -2503,6 +2529,8 @@ pub async fn run_scanner_pacing_memory_pool_fence_scenario(
     for (p, body) in [
         (".rustfs.sys/mrf/node-local.journal", b"mrf".as_slice()),
         (".rustfs.sys/buckets/.usage-progress.json", b"{}".as_slice()),
+        ("user-bkt/other/xl.meta", b"metadata".as_slice()),
+        ("user-bkt/.usage-progress.json", b"{}".as_slice()),
         ("user-bkt/a.bin", b"data-a".as_slice()),
         ("user-bkt/b.bin", b"data-b".as_slice()),
     ] {
@@ -2514,7 +2542,7 @@ pub async fn run_scanner_pacing_memory_pool_fence_scenario(
     fn collect_decommission_user_objects(disk: &SimDiskIo) -> Vec<String> {
         disk.all_files()
             .into_iter()
-            .filter(|p| !p.starts_with(".rustfs.sys/") && !p.ends_with(".usage-progress.json"))
+            .filter(|p| !scanner_skips_internal_metadata(p))
             .collect()
     }
     let user_candidates = collect_decommission_user_objects(&meta_disk);

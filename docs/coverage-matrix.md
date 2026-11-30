@@ -1,6 +1,6 @@
-# RustFS DST Complete 35-Scenario Coverage Matrix (7 Core + 19 Enterprise + 7 Scanner + 2 Composite)
+# RustFS DST Coverage Matrix
 
-> **Model Scope Note**: All 35 scenarios below execute against standalone deterministic behavioral models (`SimECStore`, `QuorumLockClient`, Turmoil TCP quorum model, and domain simulators in `crates/rustfs-dst-sim`) built over `rustfs-dst-runtime`. Upstream `rustfs/rustfs` production crates are not yet linked into this workspace.
+> **Model Scope Note**: All 48 scenarios below execute against standalone deterministic behavioral models (`SimECStore`, `QuorumLockClient`, Turmoil TCP quorum model, and domain simulators in `crates/rustfs-dst-sim`) built over `rustfs-dst-runtime`. Upstream `rustfs/rustfs` production crates are not yet linked into this workspace.
 
 ## Core Storage & Consensus Scenarios (7, `--scenario core`)
 
@@ -52,9 +52,37 @@ Mapped to real `rustfs/rustfs` and `rustfs/backlog` scanner, heal, bitrot, MRF, 
 | S6 | `scanner-ilm-repl-tier-coupling` | `#8620`, `#8454`, `#8768`, `#9354`, `#9670`, `#8834`, `#8758`, `#9434`, `#8321`, `#7959`, `#8362`, `backlog#2606` | Deleted lifecycle rule stops expiring across restart, `SimDiskIo` expiry batch handling 450 `NotFound` objects with O(1) error retention while capturing real `DiskError::Io`, replication existing-object backfill resume across restart & zero site-repl size inflation, `SimNetwork` HEAD 405 delete-marker propagation vs HTTP 500 retry control, restore copy-back atomicity, `SimDiskIo`-backed tierless no-op & single-leader tier recovery quarantining bitrotted orphans |
 | S7 | `scanner-pacing-memory-and-pool-fence` | `#8456`, `#8961`, `#8121`, `#8477`, `#9469`, `#9488`, `#7967`, `#8667`, `#7968`, `#9196`, `#8564`, `backlog#2932`, `backlog#3296`, `backlog#2147` | Strictly bounded scanner `old_cache` working set, dynamic concurrency recovery after transient `GetObject`, online local drive recovery from transient fault, lock-free periodic status reads, >64 `part.N` paginated probe, crash-persisted monotonic `PauseBacklogProof` rejecting stale epochs, real `QuorumLockClient` contention & retry on `SimCluster` source cleanup, `SimDiskIo` walker excluding internal MRF/usage-progress metadata |
 
-## Composite Multi-Pool Expansion + All-Features Scenarios (2, `--scenario composite`)
+## Composite Multi-Pool & Zero-Downtime Hot-Reload Scenarios (4, `--scenario composite` / `--scenario hot-reload`)
 
-| # | Scenario Slug | Features Combined | Chaos States & Key Invariants |
+| # | Scenario Slug | Domain | Chaos States & Key Invariants |
 |---:|---|---|---|
-| C1 | `expansion-decommission-all-features` | Live Multi-Pool Expansion + Pool Decommission + CRUD, Multipart, CAS, WORM, ILM Tag-Expiry, Tight Quota Boundary, Bitrot RS-Healing | Expands `Pool 0 -> Pool 0+1`, sets `Pool 0` to `Decommissioning` (write-admission fence), injects source bitrot & mid-move crash, executes forbidden WORM `delete_object` (must fail closed) and explicit over-quota `put_object` (must fail closed without double-charging moves), drains `Pool 0` to 0 keys with 100% SHA-256 & cross-pool `ListObjectsV2` parity |
-| C2 | `expansion-rebalance-all-features` | Live Multi-Pool Expansion + Pool Rebalance + CRUD, Multipart, CAS, WORM, ILM Tag-Expiry, Tight Quota Boundary, Bitrot RS-Healing | Expands `Pool 0 -> Pool 0+1`, interleaves cross-pool rebalance with live writes, CAS overwrites, ILM tag-retag races, forbidden WORM `delete_object` rejection, tight quota boundary enforcement, source bitrot RS-healing, and mid-move crash while keeping both pools serving with 100% SHA-256 & cross-pool `ListObjectsV2` parity |
+| C1 | `expansion-decommission-all-features` | Multi-Pool Composite | Live `3x2`/`4x4` expansion + Pool 0 decommission under concurrent S3 CRUD, Multipart, CAS, WORM, ILM tag expiration, Quota, and source-shard bitrot RS-healing |
+| C2 | `expansion-rebalance-all-features` | Multi-Pool Composite | Live `3x2`/`4x4` expansion + Cross-Pool Rebalance under concurrent S3 CRUD, Multipart, CAS, WORM, ILM tag expiration, Quota, and source-shard bitrot RS-healing |
+| C3 | `pool-hot-reload-expansion` | Zero-Downtime Hot-Reload Expansion | 4-phase Nginx-style maintenance mode (`flock` config pin, `rebalance`/`decommission` 409 guards, malformed syntax rejection, clean `apply=false` abort), fail-closed preflight (`formats_ready`, foreign `deployment_id`, clock skew, `RLIMIT_NOFILE`), 2PC joining-peer barrier preventing `BootstrapLocalTarget` writes, 3 consecutive expansions on `3x2` (1→4 pools) and 2 on `4x4`/`4x2` with strictly unchanged `MainPID`, synced `HealManager` generation, and converged fleet capability proofs |
+| C4 | `pool-hot-reload-decommission` | Zero-Downtime Hot-Reload Decommission | Decommission maintenance mode, undrained-pool / self-removal / unresolved-entry / write-gate fail-closed guards, live drain under concurrent overwrites, deletes, WORM Compliance+LegalHold, source bitrot, and mid-move crash, atomic RCU removal + physical Pool 0 node retirement with strictly unchanged surviving `MainPID`, 100% SHA-256 durability, and exact `ListObjectsV2` |
+
+## Gap Scenarios (7, `--scenario gaps`)
+
+These scenarios were added against the non-feature issue gap list. `ec0-fail-closed`, `suspended-versioning`, `lock-congestion`, `conditional-etag`, and `ec1-heal` drive `SimECStore`. `post-object-sts` is the security-layer token model. `format-bootstrap` is a `SimDiskIo` bootstrap state machine. None of them execute upstream `ecstore`.
+
+| Gap | Scenario | Intended rustfs/rustfs issues | What the simulator asserts |
+|---|---|---|---|
+| G01, G20 | `ec0-fail-closed` | `#9764` | On 1x1 and on a 4-drive EC:0 set, punching any data shard makes `decode_data` / `read_range` return `Err` (HTTP status 500, not 206). `SimECStore` GET and Range GET stay failed after heal |
+| G02 | `post-object-sts` | `#9730`, `#1073` | Form-field `x-amz-security-token` is accepted (204/201). Header and query tokens work. A redirect field returns 303. Wrong or missing tokens are 403, not a form-only 400 |
+| G03 | `suspended-versioning` | `#9713` | An older null delete marker does not leave the newer object `isLatest` after suspended DELETE. `SimECStore` GET is `NotFound` across a crash |
+| G04 | `capacity-quota` (extended) | `#9690`, `#9425`, `#1748` | Two reservations stay outstanding together (no `namespace_lock_timeout`). Delete of a `SimECStore` object frees ledger bytes so another put fits |
+| G06 | `conditional-etag` | `#1458`, `#9136` | Quoted and unquoted `If-Match` / `If-None-Match`, including `*`. Conditional GET 304 keeps inline and stored user metadata |
+| G08 | `lock-congestion` | `#9329`, `#8822`, `#9586`, `#9518`, `#9028` | A 4-peer schedule returns success in 10ms when 3 peers are fast and 503 only when quorum itself misses the 5s budget. After one node stops, Head and GET of a healthy object still match |
+| G09 | `format-bootstrap` | `#9270`, `#9509`, `#9511`, `#9553`, `#9627` | Crash before format rename leaves no final `format.json` and retry seals it. Poisoned JSON is not ready. Non-local DNS enumerates zero drives and does not dial peers. Rebuild keeps matching pool metadata |
+| G10 | `ec1-heal` | `#8953` | A 3-node EC:1 set (`3x1`, or the campaign topology when it already has parity 1 and at least 3 nodes) rebuilds one missing data shard, then fails closed when two shards are gone |
+| G12 | `s3-tables` (extended) | `#9631`, `#9632`, `#9665` | Empty overwrite/merge is malformed and does not move `versionToken`. A delete with changed files commits and is still in the lineage after crash |
+| G14 | `bucket-replication` (extended) | `#6826`, `#5442` | Replicated objects carry the target session token. `ReplicateDelete=false` does not write a target delete marker |
+| G15 | `oidc-sts-auth` (extended) | `#7330` | Discovery of only `issuer` + `jwks_uri` allows AssumeRoleWithWebIdentity. An empty document and a wrong `aud` fail |
+| G19 | scanner scenarios (strengthened) | `#8297`, `#8764`, `#8667` | Follower pause is latched by an unplanned outage and cleared by planned restart. Replacement generations are per wave, not per drive. Internal metadata is filtered by path, not a constant |
+
+Not implemented here, on purpose:
+
+- G05 multipart RSS and G18 macOS accept stalls need a real process, allocator, or kqueue. DST cannot see them.
+- G16 SSE/KMS is not modeled.
+- G07 CreateBucket/Terraform, G11 mixed-version replication, and G13 presigned date/Host are outside this simulator pass.
+- G17 hot-reload already stores `process_pid` and compares it across the maintenance transition. That check is not a constant. It still does not exec a rustfs process.
