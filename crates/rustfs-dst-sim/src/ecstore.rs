@@ -327,9 +327,20 @@ struct NodeRpcServer {
     locks: NodeLockService,
     crashes: CrashRegistry,
     buggify: Buggify,
+    probes: ProbeRegistry,
 }
 
 impl NodeRpcServer {
+    fn crash_if_armed(&self, disk: &SimDiskIo, point: CrashPoint, key: &str) -> bool {
+        if !self.crashes.take_if_armed(point, key) {
+            return false;
+        }
+        disk.crash_and_reboot();
+        self.probes
+            .reachable(&point.probe_id(), json!({"key": key, "disk": disk.id()}));
+        true
+    }
+
     fn disk(&self, idx: usize) -> Result<&Arc<SimDiskIo>, NetError> {
         self.disks
             .get(idx)
@@ -379,22 +390,15 @@ impl NodeRpcServer {
         let _ = disk.fsync_dir(&tmp_dir).await;
 
         // Crash window: MetaWriteAfterTmpBeforeRename (pre-commit).
-        if self
-            .crashes
-            .take_if_armed(CrashPoint::MetaWriteAfterTmpBeforeRename, &full_key)
-        {
-            disk.crash_and_reboot();
+        if self.crash_if_armed(disk, CrashPoint::MetaWriteAfterTmpBeforeRename, &full_key) {
             return Err(NetError::Io(
                 "crash at MetaWriteAfterTmpBeforeRename".to_string(),
             ));
         }
 
         if req.is_multipart_commit
-            && self
-                .crashes
-                .take_if_armed(CrashPoint::MultipartBeforeCommitRename, &full_key)
+            && self.crash_if_armed(disk, CrashPoint::MultipartBeforeCommitRename, &full_key)
         {
-            disk.crash_and_reboot();
             return Err(NetError::Io(
                 "crash at MultipartBeforeCommitRename".to_string(),
             ));
@@ -447,11 +451,7 @@ impl NodeRpcServer {
         }
 
         // Crash window: RenameAfterDataRename (pre-commit).
-        if self
-            .crashes
-            .take_if_armed(CrashPoint::RenameAfterDataRename, &full_key)
-        {
-            disk.crash_and_reboot();
+        if self.crash_if_armed(disk, CrashPoint::RenameAfterDataRename, &full_key) {
             return Err(NetError::Io("crash at RenameAfterDataRename".to_string()));
         }
 
@@ -466,11 +466,11 @@ impl NodeRpcServer {
         }
 
         // Crash window: RenameAfterBackupBeforeMetaCommit (pre-commit).
-        if self
-            .crashes
-            .take_if_armed(CrashPoint::RenameAfterBackupBeforeMetaCommit, &full_key)
-        {
-            disk.crash_and_reboot();
+        if self.crash_if_armed(
+            disk,
+            CrashPoint::RenameAfterBackupBeforeMetaCommit,
+            &full_key,
+        ) {
             return Err(NetError::Io(
                 "crash at RenameAfterBackupBeforeMetaCommit".to_string(),
             ));
@@ -482,11 +482,7 @@ impl NodeRpcServer {
             .map_err(|e| NetError::Io(e.to_string()))?;
 
         // Crash window: RenameAfterMetaCommit (after volatile rename, before fsync_dir).
-        if self
-            .crashes
-            .take_if_armed(CrashPoint::RenameAfterMetaCommit, &full_key)
-        {
-            disk.crash_and_reboot();
+        if self.crash_if_armed(disk, CrashPoint::RenameAfterMetaCommit, &full_key) {
             return Err(NetError::Io("crash at RenameAfterMetaCommit".to_string()));
         }
 
@@ -500,11 +496,12 @@ impl NodeRpcServer {
         let _ = disk.fsync_dir(&req.meta.bucket).await;
 
         if req.is_multipart_commit
-            && self
-                .crashes
-                .take_if_armed(CrashPoint::MultipartAfterCommitBeforeCleanup, &full_key)
+            && self.crash_if_armed(
+                disk,
+                CrashPoint::MultipartAfterCommitBeforeCleanup,
+                &full_key,
+            )
         {
-            disk.crash_and_reboot();
             return Err(NetError::Io(
                 "crash at MultipartAfterCommitBeforeCleanup".to_string(),
             ));
@@ -924,6 +921,7 @@ impl SimCluster {
                 locks: lock_svc.clone(),
                 crashes: crashes.clone(),
                 buggify: buggify.clone(),
+                probes: probes.clone(),
             });
             network.register(node_id.clone(), server);
             lock_services.insert(node_id.clone(), lock_svc);

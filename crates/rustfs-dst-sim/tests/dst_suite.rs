@@ -18,6 +18,7 @@
 //! `1x1`, `1x4`, and `3x1`. Historical scenarios are not campaign-tested on those
 //! topologies; several of them index a second node.
 
+use rustfs_dst_faults::crash::CrashPoint;
 use rustfs_dst_sim::scenarios::{ScenarioKind, run_scenario};
 use rustfs_dst_sim::topology::TopologyKind;
 
@@ -43,6 +44,35 @@ fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
                 report.violations
             );
             assert!(!report.trace_sha256.is_empty());
+        }
+    }
+}
+
+#[test]
+fn each_commit_crash_hook_fires_once_per_scenario_seed_and_topology() {
+    let (object_points, multipart_points) = CrashPoint::ALL.split_at(4);
+    for topology in [
+        TopologyKind::FourByFour,
+        TopologyKind::ThreeByTwo,
+        TopologyKind::FourByTwo,
+    ] {
+        for (scenario, points) in [
+            (ScenarioKind::CrashConsistency, object_points),
+            (ScenarioKind::MultipartCommit, multipart_points),
+        ] {
+            let report = run_scenario(scenario, topology, 2026);
+            assert!(
+                report.passed,
+                "{scenario}/{topology}: {:?}",
+                report.violations
+            );
+            for &point in points {
+                let id = point.probe_id();
+                assert_eq!(
+                    report.probes[&id].pass_count, 1,
+                    "{scenario}/{topology}: {id}"
+                );
+            }
         }
     }
 }

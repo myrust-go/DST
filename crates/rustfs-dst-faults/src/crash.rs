@@ -52,6 +52,11 @@ pub enum CrashPoint {
 }
 
 impl CrashPoint {
+    /// Probe recorded when the one-shot hook triggers a simulated crash.
+    pub fn probe_id(self) -> String {
+        format!("fault.crash_triggered.{self:?}")
+    }
+
     /// Return the 6 core `xl.meta`/multipart commit crash points in canonical order.
     pub const ALL: [CrashPoint; 6] = [
         CrashPoint::RenameAfterDataRename,

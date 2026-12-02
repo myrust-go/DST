@@ -61,7 +61,7 @@ use crate::security_obs::{
 use crate::topology::{TopologyKind, TopologySpec};
 use crate::turmoil_cluster::run_turmoil_tcp_quorum_sim;
 use rustfs_dst_faults::crash::CrashPoint;
-use rustfs_dst_faults::probe::ProbeStats;
+use rustfs_dst_faults::probe::{AssertionKind, ProbeRegistry, ProbeStats};
 use rustfs_dst_faults::scheduler::{FaultAction, SwizzleClogScheduler};
 use rustfs_dst_runtime::network::LinkFaultProfile;
 use rustfs_dst_runtime::rng::{RngSource, SimRng};
@@ -625,12 +625,69 @@ fn deterministic_payload(rng: &SimRng, min_len: usize, max_len: usize) -> Vec<u8
     buf
 }
 
+fn required_crash_points(scenario: ScenarioKind) -> &'static [CrashPoint] {
+    match scenario {
+        ScenarioKind::CrashConsistency => &[
+            CrashPoint::MetaWriteAfterTmpBeforeRename,
+            CrashPoint::RenameAfterDataRename,
+            CrashPoint::RenameAfterBackupBeforeMetaCommit,
+            CrashPoint::RenameAfterMetaCommit,
+        ],
+        ScenarioKind::MultipartCommit => &[
+            CrashPoint::MultipartBeforeCommitRename,
+            CrashPoint::MultipartAfterCommitBeforeCleanup,
+        ],
+        _ => &[],
+    }
+}
+
+/// Register deterministic coverage before executing the workload. Randomly
+/// occurring faults and unsupported degraded-quorum geometries are excluded.
+fn register_core_must_hit(probes: &ProbeRegistry, scenario: ScenarioKind, topology: TopologySpec) {
+    use AssertionKind::{Always, Reachable, Sometimes};
+
+    for &point in required_crash_points(scenario) {
+        probes.register_must_hit(&point.probe_id(), Reachable);
+    }
+    let required: &[(&str, AssertionKind)] = match scenario {
+        ScenarioKind::ErasureQuorum if matches!(topology.name, "4x4" | "3x2" | "4x2") => &[
+            ("ecstore.degraded_quorum_put_succeeded", Sometimes),
+            ("invariant.minority_partition_rejects_write", Always),
+        ],
+        ScenarioKind::BitrotHeal if topology.parity_shards > 0 => &[
+            ("ecstore.bitrot_transparently_reconstructed", Sometimes),
+            ("ecstore.heal_repaired_shards", Reachable),
+        ],
+        ScenarioKind::DistributedLockSkew => &[
+            ("invariant.monotonic_lock_immune_to_wall_clock_skew", Always),
+            ("invariant.lock_fence_token_strictly_monotonic", Always),
+            ("invariant.wall_clock_lease_expires_under_skew", Always),
+        ],
+        _ => &[],
+    };
+    for &(id, kind) in required {
+        probes.register_must_hit(id, kind);
+    }
+}
+
+fn missing_probe_violations(probes: &ProbeRegistry) -> impl Iterator<Item = InvariantViolation> {
+    probes
+        .missing_required_probes()
+        .into_iter()
+        .map(|probe| InvariantViolation {
+            invariant: "required_probe_unhit".to_string(),
+            key: probe.id,
+            detail: "required probe did not succeed in this scenario run".to_string(),
+        })
+}
+
 async fn run_scenario_async(
     scenario: ScenarioKind,
     topology: TopologySpec,
     seed: u64,
 ) -> ScenarioReport {
     let mut cluster = SimCluster::new(topology, seed);
+    register_core_must_hit(&cluster.probes, scenario, topology);
     cluster.probes.emit_setup_complete(json!({
         "scenario": scenario.slug(),
         "topology": topology.name,
@@ -1028,6 +1085,7 @@ async fn run_scenario_async(
     let trace_sha256 = hash_trace(&cluster, &trace);
     let probes = cluster.probes.snapshot();
     let mut violations = oracle.violations().to_vec();
+    violations.extend(missing_probe_violations(&cluster.probes));
     for probe in probes.values().filter(|probe| probe.is_violated()) {
         let invariant = probe.id.strip_prefix("invariant.").unwrap_or(&probe.id);
         if !violations
@@ -1451,50 +1509,55 @@ async fn scenario_multipart_commit(
         .expect("baseline v1");
     oracle.record_acked_put(&full, base.generation, base.version_id, v1_hash);
 
-    // Create multipart upload with 3 parts.
-    let upload_id = cluster.create_multipart(bucket, key);
-    let mut full_mp_payload = Vec::new();
-    for part_no in 1..=3u32 {
-        let part_data = deterministic_payload(rng, 512, 1536);
-        full_mp_payload.extend_from_slice(&part_data);
-        cluster
-            .upload_part(
-                &nodes[part_no as usize % nodes.len()],
-                &upload_id,
-                part_no,
-                &part_data,
-            )
+    const PARTS_PER_UPLOAD: u32 = 3;
+    let mut ops = 1;
+
+    for point in [
+        CrashPoint::MultipartBeforeCommitRename,
+        CrashPoint::MultipartAfterCommitBeforeCleanup,
+    ] {
+        let upload_id = cluster.create_multipart(bucket, key);
+        let mut full_mp_payload = Vec::new();
+        for part_no in 1..=PARTS_PER_UPLOAD {
+            let part_data = deterministic_payload(rng, 512, 1536);
+            full_mp_payload.extend_from_slice(&part_data);
+            cluster
+                .upload_part(
+                    &nodes[part_no as usize % nodes.len()],
+                    &upload_id,
+                    part_no,
+                    &part_data,
+                )
+                .await
+                .expect("upload_part");
+        }
+        let mp_hash = oracle.record_submitted_payload(&full, &full_mp_payload);
+
+        // Before completion, GET must return the previous object in full.
+        let pre = cluster
+            .get_object(&nodes[0], bucket, key)
             .await
-            .expect("upload_part");
+            .expect("pre-complete read");
+        oracle.check_get_result(&full, &pre);
+
+        cluster.crashes.arm(point, &full);
+        let completed = cluster
+            .complete_multipart(&nodes[0], &upload_id)
+            .await
+            .expect("complete_multipart must tolerate 1 crashed drive within write quorum");
+        oracle.record_acked_put(&full, completed.generation, completed.version_id, mp_hash);
+        trace.push(format!(
+            "multipart_complete:{point:?}:{full}:g{}",
+            completed.generation
+        ));
+
+        let post = cluster
+            .get_object(&nodes[1 % nodes.len()], bucket, key)
+            .await
+            .expect("post-complete read");
+        oracle.check_get_result(&full, &post);
+        ops += u64::from(PARTS_PER_UPLOAD) + 4;
     }
-    let mp_hash = oracle.record_submitted_payload(&full, &full_mp_payload);
-
-    // Before CompleteMultipartUpload, GetObject MUST still observe only v1 (no partial data)!
-    let pre = cluster
-        .get_object(&nodes[0], bucket, key)
-        .await
-        .expect("pre-complete read");
-    oracle.check_get_result(&full, &pre);
-
-    // Arm crash window during multipart commit, then complete!
-    cluster
-        .crashes
-        .arm(CrashPoint::MultipartBeforeCommitRename, &full);
-    let completed = cluster
-        .complete_multipart(&nodes[0], &upload_id)
-        .await
-        .expect("complete_multipart must tolerate 1 crashed drive within write quorum");
-    oracle.record_acked_put(&full, completed.generation, completed.version_id, mp_hash);
-    trace.push(format!(
-        "multipart_complete:{full}:g{}",
-        completed.generation
-    ));
-
-    let post = cluster
-        .get_object(&nodes[1 % nodes.len()], bucket, key)
-        .await
-        .expect("post-complete read");
-    oracle.check_get_result(&full, &post);
 
     // Also test AbortMultipartUpload leaves live object untouched.
     let aborted_id = cluster.create_multipart(bucket, key);
@@ -1518,7 +1581,7 @@ async fn scenario_multipart_commit(
     {
         oracle.record_violation("multipart_convergence", &full, err);
     }
-    8
+    ops + 4
 }
 
 async fn scenario_distributed_lock_skew(
@@ -1807,5 +1870,50 @@ fn apply_fault(cluster: &SimCluster, action: &FaultAction) {
         FaultAction::HealAll => {
             cluster.heal_infrastructure();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skipping_a_registered_crash_probe_fails_the_same_seed() {
+        let topology = TopologyKind::ThreeByTwo.spec();
+        let skipped = CrashPoint::MultipartAfterCommitBeforeCleanup.probe_id();
+        let executed = CrashPoint::MultipartBeforeCommitRename.probe_id();
+        let probes = ProbeRegistry::new();
+        register_core_must_hit(&probes, ScenarioKind::MultipartCommit, topology);
+        probes.reachable(&executed, json!({}));
+
+        let other_seed = ProbeRegistry::new();
+        register_core_must_hit(&other_seed, ScenarioKind::MultipartCommit, topology);
+        other_seed.reachable(&executed, json!({}));
+        other_seed.reachable(&skipped, json!({}));
+        assert_eq!(missing_probe_violations(&other_seed).count(), 0);
+
+        let violations: Vec<_> = missing_probe_violations(&probes).collect();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].invariant, "required_probe_unhit");
+        assert_eq!(violations[0].key, skipped);
+        assert_eq!(probes.snapshot()[&skipped].pass_count, 0);
+    }
+
+    #[test]
+    fn ec0_does_not_require_a_bitrot_reconstruction_probe() {
+        let probes = ProbeRegistry::new();
+        register_core_must_hit(
+            &probes,
+            ScenarioKind::BitrotHeal,
+            TopologyKind::OneByOne.spec(),
+        );
+        assert_eq!(missing_probe_violations(&probes).count(), 0);
+
+        register_core_must_hit(
+            &probes,
+            ScenarioKind::BitrotHeal,
+            TopologyKind::ThreeByTwo.spec(),
+        );
+        assert_eq!(missing_probe_violations(&probes).count(), 2);
     }
 }

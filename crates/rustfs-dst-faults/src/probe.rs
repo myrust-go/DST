@@ -27,7 +27,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
@@ -79,10 +79,29 @@ struct AntithesisAssertBody<'a> {
     details: &'a Value,
 }
 
+#[derive(Debug, Default)]
+struct ProbeState {
+    stats: BTreeMap<String, ProbeStats>,
+    required: BTreeSet<String>,
+}
+
+impl ProbeState {
+    fn stats_for(&mut self, id: &str, kind: AssertionKind) -> &mut ProbeStats {
+        self.stats
+            .entry(id.to_string())
+            .or_insert_with(|| ProbeStats {
+                id: id.to_string(),
+                kind,
+                pass_count: 0,
+                fail_count: 0,
+            })
+    }
+}
+
 /// Thread-safe assertion & coverage registry shared across a simulation run.
 #[derive(Clone, Debug)]
 pub struct ProbeRegistry {
-    stats: Arc<Mutex<BTreeMap<String, ProbeStats>>>,
+    state: Arc<Mutex<ProbeState>>,
     antithesis_file: Option<PathBuf>,
 }
 
@@ -98,7 +117,7 @@ impl ProbeRegistry {
             .map(PathBuf::from)
             .map(|dir| dir.join("sdk.jsonl"));
         Self {
-            stats: Arc::new(Mutex::new(BTreeMap::new())),
+            state: Arc::new(Mutex::new(ProbeState::default())),
             antithesis_file,
         }
     }
@@ -115,6 +134,31 @@ impl ProbeRegistry {
             }
         });
         self.append_jsonl(path, &payload);
+    }
+
+    /// Require a successful hit within this run. Registration starts at zero
+    /// observations so a skipped workload cannot satisfy the requirement.
+    pub fn register_must_hit(&self, id: &str, kind: AssertionKind) {
+        assert_ne!(kind, AssertionKind::Unreachable);
+        let mut state = self.state.lock().expect("ProbeRegistry lock poisoned");
+        let stats = state.stats_for(id, kind);
+        assert_eq!(
+            stats.kind, kind,
+            "probe {id} was registered with a different kind"
+        );
+        state.required.insert(id.to_string());
+    }
+
+    /// Return required probes that did not succeed within this run.
+    pub fn missing_required_probes(&self) -> Vec<ProbeStats> {
+        let state = self.state.lock().expect("ProbeRegistry lock poisoned");
+        state
+            .required
+            .iter()
+            .map(|id| &state.stats[id])
+            .filter(|probe| probe.pass_count == 0)
+            .cloned()
+            .collect()
     }
 
     /// Assert that `condition` is ALWAYS true at this point.
@@ -139,13 +183,12 @@ impl ProbeRegistry {
 
     fn record(&self, id: &str, kind: AssertionKind, condition: bool, details: Value) {
         {
-            let mut map = self.stats.lock().expect("ProbeRegistry lock poisoned");
-            let entry = map.entry(id.to_string()).or_insert_with(|| ProbeStats {
-                id: id.to_string(),
-                kind,
-                pass_count: 0,
-                fail_count: 0,
-            });
+            let mut state = self.state.lock().expect("ProbeRegistry lock poisoned");
+            let declared = state.required.contains(id);
+            let entry = state.stats_for(id, kind);
+            if declared {
+                assert_eq!(entry.kind, kind, "probe {id} fired with a different kind");
+            }
             if condition {
                 entry.pass_count += 1;
             } else {
@@ -192,22 +235,18 @@ impl ProbeRegistry {
 
     /// Snapshot all recorded probes.
     pub fn snapshot(&self) -> BTreeMap<String, ProbeStats> {
-        self.stats
+        self.state
             .lock()
             .expect("ProbeRegistry lock poisoned")
+            .stats
             .clone()
     }
 
     /// Merge another run's probes into this aggregate registry (used across multi-seed runs).
     pub fn merge_from(&self, other: &BTreeMap<String, ProbeStats>) {
-        let mut map = self.stats.lock().expect("ProbeRegistry lock poisoned");
+        let mut state = self.state.lock().expect("ProbeRegistry lock poisoned");
         for (id, st) in other {
-            let entry = map.entry(id.clone()).or_insert_with(|| ProbeStats {
-                id: id.clone(),
-                kind: st.kind,
-                pass_count: 0,
-                fail_count: 0,
-            });
+            let entry = state.stats_for(id, st.kind);
             entry.pass_count += st.pass_count;
             entry.fail_count += st.fail_count;
         }
@@ -215,9 +254,10 @@ impl ProbeRegistry {
 
     /// Return all violated `Always` / `Unreachable` assertions.
     pub fn violations(&self) -> Vec<ProbeStats> {
-        self.stats
+        self.state
             .lock()
             .expect("ProbeRegistry lock poisoned")
+            .stats
             .values()
             .filter(|s| s.is_violated())
             .cloned()
@@ -227,9 +267,10 @@ impl ProbeRegistry {
     /// Return any registered `Sometimes` or `Reachable` assertion whose
     /// `pass_count == 0` across a multi-seed campaign (dead / unexercised branch).
     pub fn unhit_must_hit(&self) -> Vec<ProbeStats> {
-        self.stats
+        self.state
             .lock()
             .expect("ProbeRegistry lock poisoned")
+            .stats
             .values()
             .filter(|s| {
                 matches!(s.kind, AssertionKind::Sometimes | AssertionKind::Reachable)
