@@ -36,7 +36,8 @@
 //! - **INV-8 (Foreground Isolation & I/O Budget)**: Checked in `scanner_perf.rs`.
 
 use crate::ecstore::{
-    ClusterSimConfig, MrfIntent, MrfReason, PutConditions, SimCluster, StoreError,
+    ClusterSimConfig, ExpectedObjectState, MrfIntent, MrfReason, PutConditions, SimCluster,
+    StoreError,
 };
 use crate::erasure::sha256_hex;
 use crate::oracle::ConsistencyOracle;
@@ -2683,7 +2684,7 @@ pub async fn run_scanner_all_duties_concurrent_scenario(
 
     // Verify all clusters converged physically on disk after healing.
     let errs_a = site_a
-        .verify_cluster_convergence("bkt-heal", &["mrf-target".to_string()])
+        .verify_cluster_convergence("bkt-heal", [("mrf-target", ExpectedObjectState::Live)])
         .await;
     if !errs_a.is_empty() {
         oracle.record_violation("heal_convergence", "bkt-heal/mrf-target", errs_a.join("; "));
@@ -3235,7 +3236,12 @@ pub async fn run_scanner_drive_replacement_and_unrecoverable_bitrot_scenario(
 
     // Check wiped drive was physically rebuilt for every healthy object!
     let conv = site_a
-        .verify_cluster_convergence("bkt-replace", &healthy_keys)
+        .verify_cluster_convergence(
+            "bkt-replace",
+            healthy_keys
+                .iter()
+                .map(|key| (key.as_str(), ExpectedObjectState::Live)),
+        )
         .await;
     probes.always(
         "invariant.wiped_drive_rebuilt_converged",

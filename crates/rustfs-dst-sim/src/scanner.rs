@@ -35,7 +35,7 @@
 //!    `#9469`, `#9488`, `#7967`, `#8667`, `#7968`, `#9196`, `#8564`,
 //!    `backlog#2932`, `backlog#3296`, `backlog#2147`)
 
-use crate::ecstore::{PutConditions, SimCluster, StoreError};
+use crate::ecstore::{ExpectedObjectState, PutConditions, SimCluster, StoreError};
 use crate::erasure::sha256_hex;
 use crate::oracle::ConsistencyOracle;
 use crate::topology::TopologySpec;
@@ -1208,11 +1208,11 @@ pub async fn run_scanner_deep_bitrot_heal_scenario(
     let conv_errors = cluster
         .verify_cluster_convergence(
             bucket,
-            &[
-                "inplace-bitrot".into(),
-                "xl-meta-bitrot".into(),
-                "tail-truncated".into(),
-                "stale-delete-marker".into(),
+            [
+                ("inplace-bitrot", ExpectedObjectState::Live),
+                ("xl-meta-bitrot", ExpectedObjectState::Live),
+                ("tail-truncated", ExpectedObjectState::Live),
+                ("stale-delete-marker", ExpectedObjectState::DeleteMarker),
             ],
         )
         .await;

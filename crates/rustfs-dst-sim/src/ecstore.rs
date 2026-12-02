@@ -106,6 +106,15 @@ pub struct XlMeta {
     pub shard_sha256: String,
 }
 
+/// Object state each drive must expose after recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpectedObjectState {
+    Live,
+    DeleteMarker,
+    /// No current metadata should exist, for example for a never-created key.
+    Absent,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PutResult {
     pub generation: u64,
@@ -2396,48 +2405,84 @@ impl SimCluster {
         }
     }
 
-    /// Verify post-heal convergence: every drive in the erasure set holds the
-    /// identical highest-generation `xl.meta` and valid shard checksum for every
-    /// known key, and zero `.rustfs.sys/tmp/` orphans remain.
-    pub async fn verify_cluster_convergence(&self, bucket: &str, keys: &[String]) -> Vec<String> {
+    /// Verify that every drive agrees on each expected current object or delete
+    /// marker, that live shards match their metadata, and that tmp is clean.
+    pub async fn verify_cluster_convergence<'a>(
+        &self,
+        bucket: &str,
+        expected_keys: impl IntoIterator<Item = (&'a str, ExpectedObjectState)>,
+    ) -> Vec<String> {
         let mut errors = Vec::new();
-        for key in keys {
-            let mut generations = BTreeSet::new();
-            let mut valid_drives = 0usize;
-            for (node_id, drive_idx, _) in self.drive_slots() {
-                let disk = &self.nodes[&node_id].disks[drive_idx];
-                let meta_path = format!("{bucket}/{key}/xl.meta");
-                if let Ok(bytes) = disk.read_file(&meta_path).await
-                    && let Ok(meta) = serde_json::from_slice::<XlMeta>(&bytes)
+        let slots = self.drive_slots();
+        for (key, expected) in expected_keys {
+            let meta_path = format!("{bucket}/{key}/xl.meta");
+            let mut reference: Option<XlMeta> = None;
+            for (node_id, drive_idx, slot) in &slots {
+                let disk = &self.nodes[node_id].disks[*drive_idx];
+                let location = format!("{bucket}/{key} on {node_id}:data{}", drive_idx + 1);
+                let bytes = match disk.read_file(&meta_path).await {
+                    Ok(bytes) => bytes,
+                    Err(DiskError::NotFound(_)) if expected == ExpectedObjectState::Absent => {
+                        continue;
+                    }
+                    Err(err) => {
+                        errors.push(format!(
+                            "{location}: cannot read xl.meta for {expected:?}: {err}"
+                        ));
+                        continue;
+                    }
+                };
+                if expected == ExpectedObjectState::Absent {
+                    errors.push(format!("{location}: unexpected xl.meta for absent key"));
+                    continue;
+                }
+                let meta: XlMeta = match serde_json::from_slice(&bytes) {
+                    Ok(meta) => meta,
+                    Err(err) => {
+                        errors.push(format!("{location}: invalid xl.meta: {err}"));
+                        continue;
+                    }
+                };
+
+                let is_delete = expected == ExpectedObjectState::DeleteMarker;
+                if meta.is_delete_marker != is_delete {
+                    errors.push(format!(
+                        "{location}: expected {expected:?}, found delete_marker={}",
+                        meta.is_delete_marker
+                    ));
+                    continue;
+                }
+                if meta.bucket != bucket || meta.key != key || meta.shard_index != *slot {
+                    errors.push(format!(
+                        "{location}: xl.meta has the wrong object or shard identity"
+                    ));
+                    continue;
+                }
+                if let Some(other) = &reference
+                    && (meta.generation != other.generation
+                        || meta.version_id != other.version_id
+                        || meta.orig_len != other.orig_len
+                        || meta.payload_sha256 != other.payload_sha256)
                 {
-                    generations.insert(meta.generation);
-                    if meta.is_delete_marker {
-                        valid_drives += 1;
-                    } else {
-                        let part_path = format!("{bucket}/{key}/{}/part.1", meta.version_id);
-                        if let Ok(part_bytes) = disk.read_file(&part_path).await {
-                            if sha256_hex(&part_bytes) == meta.shard_sha256 {
-                                valid_drives += 1;
-                            } else {
-                                errors.push(format!(
-                                    "{bucket}/{key} on {node_id}:data{} still has bitrot after heal",
-                                    drive_idx + 1
-                                ));
-                            }
+                    errors.push(format!(
+                        "{location}: metadata differs across drives (generation {}, version {}, length {}, digest {}; expected generation {}, version {}, length {}, digest {})",
+                        meta.generation, meta.version_id, meta.orig_len, meta.payload_sha256,
+                        other.generation, other.version_id, other.orig_len, other.payload_sha256,
+                    ));
+                }
+                if !is_delete {
+                    let part_path = format!("{bucket}/{key}/{}/part.1", meta.version_id);
+                    match disk.read_file(&part_path).await {
+                        Ok(part) if sha256_hex(&part) == meta.shard_sha256 => {}
+                        Ok(_) => {
+                            errors.push(format!("{location}: shard checksum mismatch after heal"))
+                        }
+                        Err(err) => {
+                            errors.push(format!("{location}: cannot read shard after heal: {err}"))
                         }
                     }
                 }
-            }
-            if generations.len() > 1 {
-                errors.push(format!(
-                    "{bucket}/{key} diverged generations across drives after heal: {generations:?}"
-                ));
-            }
-            if !generations.is_empty() && valid_drives != self.topology.total_drives {
-                errors.push(format!(
-                    "{bucket}/{key} converged only {valid_drives}/{} drives",
-                    self.topology.total_drives
-                ));
+                reference.get_or_insert(meta);
             }
         }
 
@@ -2492,6 +2537,161 @@ mod tests {
             shard_index: 0,
             shard_sha256: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn convergence_rejects_loss_of_every_metadata_copy_for_a_live_key() {
+        let cluster = SimCluster::new(TopologyKind::FourByFour.spec(), 2026);
+        cluster
+            .put_object(
+                "n1",
+                "bkt",
+                "obj",
+                b"acknowledged data",
+                PutConditions::default(),
+            )
+            .await
+            .expect("put");
+        let live = [("obj", ExpectedObjectState::Live)];
+        assert!(
+            cluster
+                .verify_cluster_convergence("bkt", live)
+                .await
+                .is_empty()
+        );
+
+        for (node, drive, _) in cluster.drive_slots() {
+            let disk = &cluster.nodes[&node].disks[drive];
+            disk.remove_file("bkt/obj/xl.meta")
+                .await
+                .expect("remove xl.meta");
+            disk.fsync_dir("bkt/obj").await.expect("persist removal");
+        }
+        assert!(matches!(
+            cluster.get_object("n1", "bkt", "obj").await,
+            Err(StoreError::NotFound(_))
+        ));
+
+        let errors = cluster.verify_cluster_convergence("bkt", live).await;
+        assert_eq!(errors.len(), cluster.topology.total_drives, "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .all(|error| error.contains("cannot read xl.meta for Live"))
+        );
+    }
+
+    #[tokio::test]
+    async fn convergence_rejects_live_replicas_with_distinct_versions_at_same_generation() {
+        let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 2026);
+        let put = cluster
+            .put_object(
+                "n1",
+                "bkt",
+                "obj",
+                b"acknowledged data",
+                PutConditions::default(),
+            )
+            .await
+            .expect("put");
+
+        let (node, drive, _) = cluster.drive_slots().pop().expect("last drive");
+        let disk = &cluster.nodes[&node].disks[drive];
+        let meta_path = "bkt/obj/xl.meta";
+        let bytes = disk.read_file(meta_path).await.expect("metadata");
+        let mut meta: XlMeta = serde_json::from_slice(&bytes).expect("parse metadata");
+        assert_eq!(meta.generation, put.generation);
+        let shard = disk
+            .read_file(&format!("bkt/obj/{}/part.1", meta.version_id))
+            .await
+            .expect("shard");
+        meta.version_id = "divergent-version".to_string();
+        disk.write_file("bkt/obj/divergent-version/part.1", shard)
+            .await
+            .expect("copy shard, so it still matches the metadata checksum");
+        disk.write_file(meta_path, Bytes::from(serde_json::to_vec(&meta).unwrap()))
+            .await
+            .expect("write divergent version");
+
+        let errors = cluster
+            .verify_cluster_convergence("bkt", [("obj", ExpectedObjectState::Live)])
+            .await;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("metadata differs across drives"),
+            "{errors:?}"
+        );
+        assert!(errors[0].contains("divergent-version"), "{errors:?}");
+    }
+
+    #[tokio::test]
+    async fn convergence_distinguishes_absence_and_consistent_delete_markers() {
+        let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 2026);
+        let deleted = [("obj", ExpectedObjectState::DeleteMarker)];
+        let absent = [("obj", ExpectedObjectState::Absent)];
+
+        assert!(
+            cluster
+                .verify_cluster_convergence("bkt", absent)
+                .await
+                .is_empty()
+        );
+        let errors = cluster.verify_cluster_convergence("bkt", deleted).await;
+        assert_eq!(errors.len(), cluster.topology.total_drives, "{errors:?}");
+
+        cluster
+            .put_object(
+                "n1",
+                "bkt",
+                "obj",
+                b"original data",
+                PutConditions::default(),
+            )
+            .await
+            .expect("put");
+        let (node, drive, _) = cluster.drive_slots().pop().expect("last drive");
+        let disk = &cluster.nodes[&node].disks[drive];
+        let meta_path = "bkt/obj/xl.meta";
+        let bytes = disk.read_file(meta_path).await.expect("live metadata");
+        let mut previous_live: XlMeta =
+            serde_json::from_slice(&bytes).expect("parse live metadata");
+
+        let delete = cluster
+            .delete_object("n1", "bkt", "obj")
+            .await
+            .expect("delete");
+        assert!(
+            cluster
+                .verify_cluster_convergence("bkt", deleted)
+                .await
+                .is_empty()
+        );
+        let errors = cluster.verify_cluster_convergence("bkt", absent).await;
+        assert_eq!(errors.len(), cluster.topology.total_drives, "{errors:?}");
+
+        let bytes = disk.read_file(meta_path).await.expect("delete marker");
+        let mut marker: XlMeta = serde_json::from_slice(&bytes).expect("parse delete marker");
+        marker.version_id = "different-delete-marker".to_string();
+        disk.write_file(meta_path, Bytes::from(serde_json::to_vec(&marker).unwrap()))
+            .await
+            .expect("write divergent delete marker");
+        let errors = cluster.verify_cluster_convergence("bkt", deleted).await;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("different-delete-marker"), "{errors:?}");
+
+        previous_live.generation = delete.generation;
+        disk.write_file(
+            meta_path,
+            Bytes::from(serde_json::to_vec(&previous_live).unwrap()),
+        )
+        .await
+        .expect("restore old live metadata at the delete generation");
+        let errors = cluster.verify_cluster_convergence("bkt", deleted).await;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains("expected DeleteMarker, found delete_marker=false"),
+            "{errors:?}"
+        );
     }
 
     #[tokio::test]
@@ -2574,7 +2774,7 @@ mod tests {
             .expect("still live");
         assert_eq!(got.payload, payload);
         let errors = cluster
-            .verify_cluster_convergence("bkt", &["obj".to_string()])
+            .verify_cluster_convergence("bkt", [("obj", ExpectedObjectState::Live)])
             .await;
         assert!(errors.is_empty(), "{errors:?}");
     }
@@ -2710,7 +2910,7 @@ mod tests {
             .await
             .expect("heal rolls back orphan v2");
         let errors = cluster
-            .verify_cluster_convergence("bkt", &["obj".to_string()])
+            .verify_cluster_convergence("bkt", [("obj", ExpectedObjectState::Live)])
             .await;
         assert!(errors.is_empty(), "{errors:?}");
         let after_heal = cluster

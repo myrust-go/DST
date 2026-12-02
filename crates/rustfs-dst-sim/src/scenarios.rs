@@ -21,7 +21,7 @@
 //! Issue numbers cited by a scenario are the upstream `rustfs/rustfs` behavior
 //! the model is intended to pin. A green run is not a product pass.
 
-use crate::ecstore::{PutConditions, SimCluster, StoreError};
+use crate::ecstore::{ExpectedObjectState, PutConditions, SimCluster, StoreError};
 use crate::enterprise_data::{
     run_capacity_quota_scenario, run_on_demand_migration_scenario, run_s3_tables_scenario,
 };
@@ -1263,7 +1263,15 @@ async fn scenario_erasure_quorum(
     }
     cluster.sweep_tmp_orphans(&nodes[0]).await;
 
-    for err in cluster.verify_cluster_convergence(bucket, &keys).await {
+    let expected = keys.iter().map(|key| {
+        let state = if key == del_key {
+            ExpectedObjectState::DeleteMarker
+        } else {
+            ExpectedObjectState::Live
+        };
+        (key.as_str(), state)
+    });
+    for err in cluster.verify_cluster_convergence(bucket, expected).await {
         oracle.record_violation("heal_convergence", bucket, err);
     }
     ops
@@ -1344,7 +1352,10 @@ async fn scenario_crash_consistency(
     }
 
     cluster.sweep_tmp_orphans(&nodes[0]).await;
-    for err in cluster.verify_cluster_convergence(bucket, &keys).await {
+    let expected = keys
+        .iter()
+        .map(|key| (key.as_str(), ExpectedObjectState::Live));
+    for err in cluster.verify_cluster_convergence(bucket, expected).await {
         oracle.record_violation("crash_heal_convergence", bucket, err);
     }
     ops
@@ -1412,7 +1423,7 @@ async fn scenario_bitrot_heal(
 
     cluster.sweep_tmp_orphans(&nodes[0]).await;
     for err in cluster
-        .verify_cluster_convergence(bucket, &[key.to_string()])
+        .verify_cluster_convergence(bucket, [(key, ExpectedObjectState::Live)])
         .await
     {
         oracle.record_violation("bitrot_convergence", &full, err);
@@ -1502,7 +1513,7 @@ async fn scenario_multipart_commit(
     let _ = cluster.heal_object(&nodes[0], bucket, key).await;
     cluster.sweep_tmp_orphans(&nodes[0]).await;
     for err in cluster
-        .verify_cluster_convergence(bucket, &[key.to_string()])
+        .verify_cluster_convergence(bucket, [(key, ExpectedObjectState::Live)])
         .await
     {
         oracle.record_violation("multipart_convergence", &full, err);
@@ -1693,18 +1704,28 @@ async fn scenario_swizzle_clog_chaos(
         cluster.clock.advance(Duration::from_millis(250));
     }
 
-    // Final recovery: heal infrastructure, run object healer + tmp GC, verify ALL keys readable & converged!
+    // After recovery, use the oracle to validate current reads, then check each drive
+    // for the corresponding object or delete marker.
     cluster.heal_infrastructure();
     for key in &keys {
         let _ = cluster.heal_object(&nodes[0], bucket, key).await;
     }
     cluster.sweep_tmp_orphans(&nodes[0]).await;
 
+    let mut expected = Vec::with_capacity(keys.len());
     for key in &keys {
         let full = format!("{bucket}/{key}");
         match cluster.get_object(&nodes[0], bucket, key).await {
-            Ok(got) => oracle.check_get_result(&full, &got),
-            Err(StoreError::NotFound(_)) => oracle.check_read_not_found(&full),
+            Ok(got) => {
+                oracle.check_get_result(&full, &got);
+                expected.push((key.as_str(), ExpectedObjectState::Live));
+            }
+            Err(StoreError::NotFound(_)) => {
+                oracle.check_read_not_found(&full);
+                // Every key had a successful initial PUT. A later legal NotFound
+                // must be backed by a converged delete marker.
+                expected.push((key.as_str(), ExpectedObjectState::DeleteMarker));
+            }
             Err(e) => oracle.record_violation(
                 "post_chaos_availability",
                 &full,
@@ -1714,7 +1735,7 @@ async fn scenario_swizzle_clog_chaos(
         ops += 1;
     }
 
-    for err in cluster.verify_cluster_convergence(bucket, &keys).await {
+    for err in cluster.verify_cluster_convergence(bucket, expected).await {
         oracle.record_violation("chaos_convergence", bucket, err);
     }
     ops
