@@ -16,7 +16,8 @@
 //! A recovery probe is an explicit success. This model exercises neither wall-clock expiry
 //! nor real RPC transports. Its routing decisions drive the existing SimECStore quorum path.
 
-use crate::ecstore::{PutConditions, SimCluster, StoreError};
+use crate::ecstore::{PutConditions, PutResult, SimCluster, StoreError};
+use crate::topology::TopologySpec;
 use rustfs_dst_runtime::rng::RngSource;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -73,6 +74,24 @@ impl Peer {
 
     fn routes(&self, drive: usize) -> bool {
         !self.degraded() && !self.drives[drive].faulty
+    }
+}
+
+// SimECStore reads current metadata before staging a write. On layouts with
+// equal read/write thresholds the metadata read is the first operation to fail.
+fn put_matches_quorum(
+    result: &Result<PutResult, StoreError>,
+    online: usize,
+    topo: TopologySpec,
+) -> bool {
+    if online < topo.read_quorum {
+        matches!(result, Err(StoreError::ReadQuorumNotMet { healthy, required })
+            if *healthy == online && *required == topo.read_quorum)
+    } else if online < topo.write_quorum {
+        matches!(result, Err(StoreError::WriteQuorumNotMet { acked, required })
+            if *acked == online && *required == topo.write_quorum)
+    } else {
+        result.is_ok()
     }
 }
 
@@ -156,7 +175,7 @@ pub(crate) async fn run(
             PutConditions::default(),
         )
         .await;
-    let below_ok = matches!(below, Err(StoreError::WriteQuorumNotMet { required, .. }) if required == topo.write_quorum);
+    let below_ok = put_matches_quorum(&below, topo.write_quorum - 1, topo);
     cluster.probes.always(
         "peer_health.write_below_quorum",
         below_ok,
@@ -207,11 +226,7 @@ pub(crate) async fn run(
             PutConditions::default(),
         )
         .await;
-    let outage_ok = if other_drives >= topo.write_quorum {
-        outage.is_ok()
-    } else {
-        matches!(outage, Err(StoreError::WriteQuorumNotMet { required, .. }) if required == topo.write_quorum)
-    };
+    let outage_ok = put_matches_quorum(&outage, other_drives, topo);
     cluster.probes.always("peer_health.outage_respects_remaining_quorum", outage_ok,
         json!({"other_drives": other_drives, "required": topo.write_quorum, "write": format!("{outage:?}")}));
     peer.success(first);
