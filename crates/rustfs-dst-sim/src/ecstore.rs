@@ -804,6 +804,8 @@ struct CommitShardReq {
     #[serde(default)]
     preserve_versions: bool,
     #[serde(default)]
+    reset_versions: bool,
+    #[serde(default)]
     shard_sha256s: Vec<String>,
 }
 
@@ -880,6 +882,8 @@ enum ReadShardResp {
     },
     /// `xl.meta` exists on an online drive but failed CRC/JSON decode (`rustfs#5837`).
     CorruptMeta {
+        #[serde(default)]
+        empty: bool,
         #[serde(default)]
         delete_watermark: u64,
     },
@@ -1428,7 +1432,6 @@ impl NodeRpcServer {
             .map_err(|e| NetError::Io(e.to_string()))?;
         if req.preserve_versions {
             let versions_path = format!("{obj_dir}/versions.json");
-            let mut versions = read_versions_file(disk, &versions_path).await?;
             let rec = ObjectVersionRecord {
                 generation: req.meta.generation,
                 version_id: req.meta.version_id.clone(),
@@ -1437,9 +1440,15 @@ impl NodeRpcServer {
                 payload_sha256: req.meta.payload_sha256.clone(),
                 shard_sha256s: req.shard_sha256s.clone(),
             };
-            if !versions
-                .iter()
-                .any(|v| v.generation == rec.generation && v.version_id == rec.version_id)
+            let mut versions = if req.reset_versions {
+                Vec::new()
+            } else {
+                read_versions_file(disk, &versions_path).await?
+            };
+            if req.reset_versions
+                || !versions
+                    .iter()
+                    .any(|v| v.generation == rec.generation && v.version_id == rec.version_id)
             {
                 versions.push(rec);
                 versions.sort();
@@ -1597,7 +1606,10 @@ impl NodeRpcServer {
             Err(DiskError::NotFound(_)) => ReadShardResp::NotFound { delete_watermark },
             Err(e) => return Err(NetError::Io(e.to_string())),
             Ok(bytes) => match serde_json::from_slice::<XlMeta>(&bytes) {
-                Err(_) => ReadShardResp::CorruptMeta { delete_watermark },
+                Err(_) => ReadShardResp::CorruptMeta {
+                    empty: bytes.is_empty(),
+                    delete_watermark,
+                },
                 Ok(meta) => {
                     let shard_bytes = if req.include_data && !meta.is_delete_marker {
                         let part_path =
@@ -3151,6 +3163,12 @@ type SsecManifestMap = BTreeMap<(String, String, String), SsecObjectManifest>;
 
 pub(crate) type ClusterMedia = BTreeMap<String, (Vec<Arc<SimDiskIo>>, Arc<SimDiskIo>)>;
 
+#[derive(Default)]
+struct CorruptHeads {
+    count: usize,
+    has_empty: bool,
+}
+
 impl SimCluster {
     pub fn new(topology: TopologySpec, seed: u64) -> Self {
         Self::new_with_config(topology, seed, ClusterSimConfig::default())
@@ -3705,7 +3723,7 @@ impl SimCluster {
         include_watermark: bool,
     ) -> (
         usize,
-        usize,
+        CorruptHeads,
         Vec<(usize, XlMeta, Option<Vec<u8>>)>,
         Vec<u64>,
     ) {
@@ -3737,7 +3755,7 @@ impl SimCluster {
         }
 
         let mut responded = 0usize;
-        let mut corrupt_count = 0usize;
+        let mut corrupt = CorruptHeads::default();
         let mut found = Vec::new();
         let mut watermarks = Vec::new();
         for (node_id, drive_idx, global_idx, res) in ordered.into_iter().flatten() {
@@ -3756,8 +3774,12 @@ impl SimCluster {
                         }
                         found.push((global_idx, meta, shard_bytes));
                     }
-                    ReadShardResp::CorruptMeta { delete_watermark } => {
-                        corrupt_count += 1;
+                    ReadShardResp::CorruptMeta {
+                        empty,
+                        delete_watermark,
+                    } => {
+                        corrupt.count += 1;
+                        corrupt.has_empty |= empty;
                         if delete_watermark > 0 {
                             watermarks.push(delete_watermark);
                         }
@@ -3774,7 +3796,7 @@ impl SimCluster {
                 }
             }
         }
-        (responded, corrupt_count, found, watermarks)
+        (responded, corrupt, found, watermarks)
     }
 
     /// Execute an erasure-coded `PutObject` with optional conditional headers.
@@ -3874,7 +3896,7 @@ impl SimCluster {
         generation: u64,
         version_id: &str,
     ) -> Result<(), StoreError> {
-        let (responded, corrupt_count, found, _) = self
+        let (responded, corrupt, found, _) = self
             .read_all_metas_detailed(via_node, bucket, key, false, false)
             .await;
         if responded < self.topology.read_quorum {
@@ -3922,9 +3944,9 @@ impl SimCluster {
                 required: matching_slots.len(),
             });
         }
-        if corrupt_count > 0 {
+        if corrupt.count > 0 {
             return Err(StoreError::ReadQuorumNotMet {
-                healthy: responded.saturating_sub(corrupt_count),
+                healthy: responded.saturating_sub(corrupt.count),
                 required: self.topology.total_drives,
             });
         }
@@ -3989,11 +4011,26 @@ impl SimCluster {
             (Some(lease), token)
         };
 
-        let (responded, _corrupt, found, watermarks) = self
+        let (responded, corrupt, found, watermarks) = self
             .read_all_metas_detailed(via_node, bucket, key, false, true)
             .await;
+        let preserve_versions = self.is_bucket_versioned(bucket);
+        let recover_empty = preserve_versions
+            && self.topology.total_drives == 1
+            && corrupt.has_empty
+            && !is_delete_marker
+            && !is_multipart_commit
+            && copied_version.is_none()
+            && !conditions.if_none_match_any
+            && conditions.if_none_match_etag.is_none()
+            && conditions.if_match_sha256.is_none();
+        let healthy = if preserve_versions && corrupt.count > 0 && !recover_empty {
+            found.len()
+        } else {
+            responded
+        };
         let max_delete_watermark = watermarks.iter().copied().max().unwrap_or(0);
-        let read_quorum_failed = responded < self.topology.read_quorum;
+        let read_quorum_failed = healthy < self.topology.read_quorum;
         self.probes.sometimes(
             "ecstore.quorum_rejection",
             read_quorum_failed,
@@ -4004,7 +4041,7 @@ impl SimCluster {
                 lock_client.release(lease).await;
             }
             return Err(StoreError::ReadQuorumNotMet {
-                healthy: responded,
+                healthy,
                 required: self.topology.read_quorum,
             });
         }
@@ -4080,7 +4117,6 @@ impl SimCluster {
         };
         let all_shard_sha256s: Vec<String> = shards.iter().map(|s| s.sha256_hex.clone()).collect();
 
-        let preserve_versions = self.is_bucket_versioned(bucket);
         let slots = self.drive_slots();
         let mut req_payloads = Vec::with_capacity(slots.len());
         for (node_id, drive_idx, global_idx) in &slots {
@@ -4110,6 +4146,7 @@ impl SimCluster {
                 shard_bytes,
                 is_multipart_commit,
                 preserve_versions,
+                reset_versions: recover_empty,
                 shard_sha256s: all_shard_sha256s.clone(),
             };
             req_payloads.push((
